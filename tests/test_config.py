@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import pytest
 
 from agentcli.config import DEFAULT_MODEL, Config, ConfigError, init_config, load_config
@@ -185,3 +187,131 @@ plugins = ["plugins/custom.py"]
     cfg = load_config(path)
     assert cfg.app.load_agents_md is False
     assert cfg.app.plugins == ["plugins/custom.py"]
+
+
+def _config_from_toml(tmp_path: Path, content: str, preset: str | None = None) -> Config:
+    path = tmp_path / "loop.toml"
+    path.write_text(content, encoding="utf-8")
+    return load_config(path, preset=preset)
+
+
+@pytest.mark.parametrize("content", [None, "", "[agent_loop]\n"])
+def test_loaded_agent_loop_defaults(tmp_path: Path, content: str | None) -> None:
+    path = tmp_path / "loop.toml"
+    if content is not None:
+        path.write_text(content, encoding="utf-8")
+    loop = load_config(path).agent_loop
+    assert loop.enabled is False
+    assert loop.max_iterations == 5
+    assert loop.reflection_enabled is True
+    assert loop.plan_model_override == ""
+    assert loop.reflect_model_override == ""
+
+
+@pytest.mark.parametrize(
+    ("literal", "expected"),
+    [
+        ("1", 1),
+        ("7", 7),
+        ('" 8 "', 8),
+        ("true", 1),
+        ("8.9", 8),
+        ("1.0", 1),
+        ("1000000000000", 1000000000000),
+    ],
+)
+def test_agent_loop_iteration_coercion(tmp_path: Path, literal: str, expected: int) -> None:
+    loop = _config_from_toml(tmp_path, f"[agent_loop]\nmax_iterations = {literal}\n").agent_loop
+    assert loop.max_iterations == expected
+    assert type(loop.max_iterations) is int
+
+
+@pytest.mark.parametrize(
+    ("preset", "disk_value", "expected"),
+    [
+        ("coding", "2", 8),
+        ("coding", '"invalid"', 8),
+        ("chat", "19", 19),
+        ("minimal", "19", 19),
+        ("chat", None, 5),
+        ("minimal", None, 5),
+    ],
+)
+def test_agent_loop_preset_iteration_precedence(
+    tmp_path: Path, preset: str, disk_value: str | None, expected: int
+) -> None:
+    content = "[agent_loop]\nenabled = false\nreflection_enabled = false\n"
+    if disk_value is not None:
+        content += f"max_iterations = {disk_value}\n"
+    loop = _config_from_toml(tmp_path, content, preset=preset).agent_loop
+    assert loop.max_iterations == expected
+    assert loop.enabled is (preset == "coding")
+    assert loop.reflection_enabled is False
+
+
+@pytest.mark.parametrize(
+    ("literal", "detail"),
+    [
+        ("0", "must be >= 1, got 0"),
+        ("-2", "must be >= 1, got -2"),
+        ("false", "must be >= 1, got 0"),
+        ("0.9", "must be >= 1, got 0"),
+        ("-0.9", "must be >= 1, got 0"),
+        ('"two"', "expected an integer, got 'two'"),
+        ("[]", "expected an integer, got '[]'"),
+        ("[1, 2]", "expected an integer, got '[1, 2]'"),
+    ],
+)
+def test_agent_loop_invalid_iterations_exact_error(
+    tmp_path: Path, literal: str, detail: str
+) -> None:
+    with pytest.raises(ConfigError) as error:
+        _config_from_toml(tmp_path, f"[agent_loop]\nmax_iterations = {literal}\n")
+    assert type(error.value) is ConfigError
+    assert str(error.value) == f"Invalid value for 'agent_loop.max_iterations': {detail}"
+
+
+@pytest.mark.parametrize(("literal", "kind"), [("1", "int"), ('"wrong"', "str"), ("[]", "list")])
+def test_agent_loop_wrong_section_type(tmp_path: Path, literal: str, kind: str) -> None:
+    # Preserve the existing uncaught AttributeError at this legacy boundary.
+    with pytest.raises(AttributeError) as error:
+        _config_from_toml(tmp_path, f"agent_loop = {literal}\n")
+    assert type(error.value) is AttributeError
+    assert str(error.value) == f"'{kind}' object has no attribute 'get'"
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        (
+            (
+                '[routing]\nbudget_tier = "unknown"\n[agent_loop]\nmax_iterations = 0\n'
+                "[memory]\nretention_days = -1\n"
+            ),
+            (
+                "Invalid value for 'routing.budget_tier': expected one of "
+                "['low', 'medium', 'high'], got 'unknown'"
+            ),
+        ),
+        (
+            "[agent_loop]\nmax_iterations = 0\n[memory]\nretention_days = -1\n",
+            "Invalid value for 'agent_loop.max_iterations': must be >= 1, got 0",
+        ),
+        (
+            (
+                '[routing]\nmax_fallbacks = "two"\n[agent_loop]\nmax_iterations = 1\n'
+                "[memory]\nretention_days = -1\n"
+            ),
+            "Invalid value for 'memory.retention_days': must be >= 0, got -1",
+        ),
+        (
+            '[routing]\nmax_fallbacks = "two"\n[agent_loop]\nmax_iterations = 0\n',
+            "Invalid value for 'agent_loop.max_iterations': must be >= 1, got 0",
+        ),
+    ],
+)
+def test_agent_loop_validation_precedence(tmp_path: Path, content: str, expected: str) -> None:
+    with pytest.raises(ConfigError) as error:
+        _config_from_toml(tmp_path, content)
+    assert type(error.value) is ConfigError
+    assert str(error.value) == expected
