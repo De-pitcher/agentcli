@@ -134,7 +134,7 @@ TOOL_DEFINITIONS: dict[str, dict[str, Any]] = {
         "type": "function",
         "function": {
             "name": "workspace",
-            "description": "Inspect git status, search for files, search code contents, list directory tree, or manage git branches and isolated worktrees across the repository.",
+            "description": "Inspect git status, search for files, search code contents, list directory tree, or manage git branches across the repository. Governed worktree inventory uses the separate worktree tool.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -146,7 +146,6 @@ TOOL_DEFINITIONS: dict[str, dict[str, Any]] = {
                             "search_code",
                             "list_tree",
                             "git_branch",
-                            "git_worktree",
                         ],
                         "description": "Operation to perform",
                     },
@@ -164,16 +163,12 @@ TOOL_DEFINITIONS: dict[str, dict[str, Any]] = {
                     },
                     "branch_name": {
                         "type": "string",
-                        "description": "Branch name for git_branch or git_worktree operations",
-                    },
-                    "worktree_path": {
-                        "type": "string",
-                        "description": "Destination path for git_worktree operations",
+                        "description": "Branch name for git_branch operations",
                     },
                     "action": {
                         "type": "string",
                         "enum": ["create", "remove", "delete", "checkout", "list"],
-                        "description": "Action for git_branch or git_worktree operations",
+                        "description": "Action for git_branch operations",
                     },
                     "max_depth": {
                         "type": "integer",
@@ -429,38 +424,18 @@ TOOL_DEFINITIONS: dict[str, dict[str, Any]] = {
         "type": "function",
         "function": {
             "name": "worktree",
-            "description": "Create, list, diff, merge, and discard isolated Git worktrees for safe sandboxed development and refactoring",
+            "description": "List catalog-backed live worktrees in the authorized workspace. Governed mutations and other worktree operations are unavailable.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["create", "list", "status", "diff", "merge", "discard", "prune"],
-                        "description": "Action to perform: create sandbox worktree, list active worktrees, check status/dirty files, show unified diff, merge to base branch, discard worktree, or prune stale checkouts",
-                    },
-                    "branch": {
-                        "type": "string",
-                        "description": "Branch name for the worktree sandbox (required for create, status, diff, merge, discard)",
-                    },
-                    "base_ref": {
-                        "type": "string",
-                        "description": "Base branch or commit to branch off (defaults to current branch/HEAD)",
-                    },
-                    "strategy": {
-                        "type": "string",
-                        "enum": ["squash", "merge"],
-                        "description": "Merge strategy when merging worktree back into target branch (default: squash)",
-                    },
-                    "commit_message": {
-                        "type": "string",
-                        "description": "Commit message for squash merge or auto-commit",
-                    },
-                    "delete_branch": {
-                        "type": "boolean",
-                        "description": "Whether to delete the git branch when discarding worktree (default: false)",
+                        "enum": ["list"],
+                        "description": "List managed live worktrees (default when omitted).",
                     },
                 },
-                "required": ["action"],
+                "required": [],
+                "additionalProperties": False,
             },
         },
     },

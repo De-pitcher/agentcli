@@ -393,13 +393,7 @@ class ToolRegistry:
         self.register(
             SubAgentType.WORKTREE.value,
             lambda: WorktreeAgent(
-                manager=__import__(
-                    "agentcli.worktree.manager", fromlist=["WorktreeManager"]
-                ).WorktreeManager(
-                    repo_root=self.context.policy.root,
-                    policy=self.context.policy,
-                    defer_validation=True,
-                )
+                config={"policy": self.context.policy},
             ),
         )
 

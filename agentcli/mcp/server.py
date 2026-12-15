@@ -7,6 +7,7 @@ integration with external agent hosts such as Claude Desktop, Antigravity, Curso
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import logging
 import sys
@@ -14,6 +15,7 @@ from typing import Any
 
 from .. import __version__
 from ..agent.registry import ToolRegistry
+from ..tools_schema import TOOL_DEFINITIONS
 
 logger = logging.getLogger(__name__)
 
@@ -292,7 +294,11 @@ class MCPServer:
                 "properties": {},
                 "required": [],
             }
-            if name == "file_ops":
+            if name == "worktree":
+                definition = TOOL_DEFINITIONS["worktree"]["function"]
+                desc = definition["description"]
+                input_schema = copy.deepcopy(definition["parameters"])
+            elif name == "file_ops":
                 desc = "Perform file operations: read, write, create, delete, list, or mkdir. Paths are constrained to the working directory."
                 input_schema = {
                     "type": "object",

@@ -21,13 +21,28 @@ class WorktreeAgent(SubAgent):
         workspace_dir: str | Path | None = None,
         config: dict[str, Any] | None = None,
     ) -> None:
-        super().__init__(agent_type=SubAgentType.WORKTREE)
-        self.manager = manager or WorktreeManager(repo_root=workspace_dir)
+        super().__init__(agent_type=SubAgentType.WORKTREE, config=config)
+        governed = self._captured_policy is not None or self._explicit_policy
+        self.manager = manager or (None if governed else WorktreeManager(repo_root=workspace_dir))
         self._config = config or {}
 
     async def run(self, task: SubAgentTask) -> SubAgentResult:
         """Execute worktree management actions."""
         payload = task.payload or {}
+        from ..policy import active_policy
+
+        policy = active_policy.get()
+        if policy is not None:
+            from ..worktree.inventory import authorize_inventory, list_inventory
+
+            authorize_inventory(payload)
+            return SubAgentResult(
+                task_id=task.id,
+                agent_type=task.agent_type,
+                success=True,
+                output=await list_inventory(policy),
+            )
+        assert self.manager is not None
         action = payload.get("action", "list").lower()
 
         try:

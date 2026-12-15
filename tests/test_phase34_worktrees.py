@@ -294,8 +294,9 @@ def test_tool_definitions_has_worktree():
     assert "worktree" in TOOL_DEFINITIONS
     wt_def = TOOL_DEFINITIONS["worktree"]
     assert "action" in wt_def["function"]["parameters"]["properties"]
-    assert "branch" in wt_def["function"]["parameters"]["properties"]
-    assert "strategy" in wt_def["function"]["parameters"]["properties"]
+    assert wt_def["function"]["parameters"]["properties"]["action"]["enum"] == ["list"]
+    assert "branch" not in wt_def["function"]["parameters"]["properties"]
+    assert "strategy" not in wt_def["function"]["parameters"]["properties"]
 
     tool_list = get_tool_definitions([SubAgentType.WORKTREE])
     assert len(tool_list) == 1
