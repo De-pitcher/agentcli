@@ -11,6 +11,7 @@ from .agent.checkpoints import CheckpointManager
 from .agent.drift_detector import PlanDriftDetector
 from .agent.events import LoopEvent
 from .agent.loop import AgentLoop, is_agentic_task
+from .agent.outcome import UNVERIFIED_COMPLETION, closing_loop_stream
 from .agent.registry import ToolRegistry
 from .agent.rollback import AutoHealingManager
 from .agent.tasks import TaskManager
@@ -367,15 +368,18 @@ class AgentSession:
 
         if self.should_use_loop(expanded_text):
             finish_output = None
-            loop_summary = None
-            async for event in self.run_loop(expanded_text):
-                from .agent.events import FinishEvent, LoopErrorEvent
+            loop_summary = UNVERIFIED_COMPLETION
+            async with closing_loop_stream(self.run_loop(expanded_text)) as events:
+                async for event in events:
+                    from .agent.events import FinishEvent, LoopErrorEvent
 
-                if isinstance(event, FinishEvent):
-                    finish_output = getattr(event, "output", None)
-                    loop_summary = event.summary
-                elif isinstance(event, LoopErrorEvent):
-                    loop_summary = f"[loop error] {event.error}"
+                    if isinstance(event, FinishEvent):
+                        finish_output = getattr(event, "output", None)
+                        loop_summary = event.summary
+                        break
+                    elif isinstance(event, LoopErrorEvent):
+                        loop_summary = f"[loop error] {event.error}"
+                        break
 
             full_reply = finish_output if finish_output else (loop_summary or "(loop completed)")
             await self.async_add_assistant_message(full_reply)
@@ -462,8 +466,9 @@ class AgentSession:
 
 
         try:
-            async for event in loop.run():
-                yield event
+            async with closing_loop_stream(loop.run()) as events:
+                async for event in events:
+                    yield event
         finally:
             cost = getattr(loop, "cumulative_cost_usd", 0.0)
             if cost > 0.0:

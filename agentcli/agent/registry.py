@@ -294,6 +294,7 @@ class ToolRegistry:
         )
         token = active_policy.set(self.context.policy)
         usage_token = active_ledger.set(self.context.ledger)
+        dispatched = False
         try:
             async with asyncio.timeout(self.context.policy.timeout_seconds):
                 validate(payload, {"type": "object"})
@@ -302,8 +303,17 @@ class ToolRegistry:
                 validate(payload, self.specs[agent_type].schema)
                 await self.context.policy.aauthorize(agent_type, payload)
                 agent = factory()
+                dispatched = True
                 result: SubAgentResult = await agent.run(task)
-                from .evidence import annotate
+                from .evidence import annotate, capture_execution
+
+                capture_execution(
+                    result,
+                    agent_type,
+                    self.specs[agent_type].operation(payload),
+                    payload,
+                    self.context.tasks,
+                )
 
                 annotate(
                     result,
@@ -315,12 +325,17 @@ class ToolRegistry:
                 return result
         except Exception as exc:  # noqa: BLE001
             logger.warning("ToolRegistry: tool '%s' raised unexpectedly: %s", agent_type, exc)
-            return SubAgentResult(
+            result = SubAgentResult(
                 task_id=task.id,
                 agent_type=self._safe_type(agent_type),
                 success=False,
                 error=str(exc),
             )
+            if not dispatched:
+                from .evidence import capture_rejection
+
+                capture_rejection(result)
+            return result
 
         finally:
             active_policy.reset(token)

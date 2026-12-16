@@ -25,7 +25,8 @@ import logging
 import re
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
+from contextlib import aclosing
 from typing import Any
 
 from ..openrouter_client import OpenRouterError, RateLimitedError
@@ -45,6 +46,7 @@ from .events import (
     StepStartEvent,
     StrategyRecoveryEvent,
 )
+from .evidence import CompletionTracker, DispatchCapture, active_capture
 from .protocols import ExecutorProtocol, PlannerProtocol, ReflectorProtocol
 from .reflector import DefaultReflector, LLMReflector, ReflectDecision, ReflectOutcome
 from .registry import ToolRegistry
@@ -137,6 +139,7 @@ class AgentLoop:
         self._all_results: list[SubAgentResult] = []
         self._running_tasks: list[asyncio.Task[Any]] = []
         self._start_time: float | None = None
+        self._active_invocation = False
 
 
     def cancel(self) -> None:
@@ -145,7 +148,7 @@ class AgentLoop:
             if not task.done():
                 task.cancel()
 
-    async def run(self) -> AsyncIterator[LoopEvent]:
+    async def run(self) -> AsyncGenerator[LoopEvent, None]:
         """Drive the loop and yield LoopEvent objects.
 
         Usage::
@@ -154,16 +157,29 @@ class AgentLoop:
                 if isinstance(event, FinishEvent):
                     print("Done:", event.summary)
         """
-        async for event in self._run_impl():
-            yield event
+        if self._active_invocation:
+            yield LoopErrorEvent(
+                run_id=self.run_id,
+                error="Task completion is unverified: this loop already has an active invocation.",
+            )
+            return
+        self._active_invocation = True
+        try:
+            async with aclosing(self._run_impl()) as events:
+                async for event in events:
+                    yield event
+        finally:
+            self._active_invocation = False
 
-    async def _run_impl(self) -> AsyncIterator[LoopEvent]:
+    async def _run_impl(self) -> AsyncGenerator[LoopEvent, None]:
         """Internal generator-based implementation."""
         current_plan: list[dict[str, Any]] = []
         needs_plan = True
         is_replan = False
         outcome: ReflectOutcome | None = None
         self._start_time = time.monotonic()
+        completion = CompletionTracker()
+        owner_id = uuid.uuid4().hex
 
         try:
             for iteration in range(1, self.max_iterations + 1):
@@ -231,7 +247,9 @@ class AgentLoop:
                     )
 
                     t0 = time.monotonic()
-                    result = await self._execute_step(agent_type, payload, iteration)
+                    result = await self._execute_step(
+                        agent_type, payload, iteration, completion, owner_id
+                    )
                     step_duration = time.monotonic() - t0
                     step_results.append(result)
                     self._all_results.append(result)
@@ -363,6 +381,24 @@ class AgentLoop:
 
                 if outcome is None:
                     outcome = self.reflector.reflect(self.goal, current_plan, step_results)
+
+                if outcome.decision == ReflectDecision.FINISH:
+                    completion_error = completion.error()
+                    if completion_error is None and any(
+                        not result.success for result in step_results
+                    ):
+                        completion_error = "Task completion is unverified: a step did not succeed."
+                    if completion_error is not None:
+                        yield ReflectEvent(
+                            iteration=iteration,
+                            run_id=self.run_id,
+                            decision=ReflectDecision.FAIL.value,
+                            reason=completion_error,
+                        )
+                        yield LoopErrorEvent(
+                            iteration=iteration, run_id=self.run_id, error=completion_error
+                        )
+                        return
 
                 yield ReflectEvent(
                     iteration=iteration,
@@ -511,6 +547,8 @@ class AgentLoop:
         agent_type: str,
         payload: dict[str, Any],
         iteration: int,
+        completion: CompletionTracker,
+        owner_id: str,
     ) -> SubAgentResult:
         """Execute a single step via the Executor registry.
 
@@ -524,7 +562,29 @@ class AgentLoop:
                 payload["models"] = decision.models
 
         try:
-            coro = self.registry.execute(agent_type, payload)
+
+            async def dispatch() -> SubAgentResult:
+                from ..runtime import active_run_id
+
+                capture = DispatchCapture(owner_id)
+                capture_token = active_capture.set(capture)
+                owner_token = active_run_id.set(owner_id)
+                try:
+                    try:
+                        result = await self.registry.execute(agent_type, payload)
+                    except Exception:
+                        failed = SubAgentResult(
+                            "loop-error", self._safe_subagent_type(agent_type), False
+                        )
+                        completion.observe(agent_type, payload, failed, capture)
+                        raise
+                    completion.observe(agent_type, payload, result, capture)
+                    return result
+                finally:
+                    active_run_id.reset(owner_token)
+                    active_capture.reset(capture_token)
+
+            coro = dispatch()
             task: asyncio.Task[SubAgentResult] = asyncio.ensure_future(coro)
             self._running_tasks.append(task)
             try:

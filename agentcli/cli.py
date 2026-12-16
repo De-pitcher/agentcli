@@ -19,6 +19,7 @@ from .agent.events import (
     StepStartEvent,
 )
 from .agent.loop import LoopIterationLimitError
+from .agent.outcome import UNVERIFIED_COMPLETION, closing_loop_stream
 from .config import Config, ConfigError, init_config, load_config
 from .exit_codes import ExitCode
 from .files import FileReadError, expand_file_references, load_agents_md
@@ -1051,17 +1052,22 @@ async def run_chat(args: argparse.Namespace, config: Config) -> int:
 
                         if manifest.execution_mode == "loop" or session.should_use_loop(rendered):
                             await session.async_add_user_message(rendered)
-                            loop_summary = None
+                            loop_summary = UNVERIFIED_COMPLETION
                             try:
                                 with renderer.status_spinner(f"Running skill {manifest.name}..."):
-                                    async for event in session.run_loop(rendered):
-                                        renderer.render_loop_event(event, verbose=verbose)
-                                        if isinstance(event, FinishEvent):
-                                            loop_summary = event.summary
-                                            if getattr(event, "output", None):
-                                                loop_summary = f"{event.summary}\n\n{event.output}"
-                                        elif isinstance(event, LoopErrorEvent):
-                                            loop_summary = f"[loop error] {event.error}"
+                                    async with closing_loop_stream(session.run_loop(rendered)) as events:
+                                        async for event in events:
+                                            renderer.render_loop_event(event, verbose=verbose)
+                                            if isinstance(event, FinishEvent):
+                                                loop_summary = event.summary
+                                                if getattr(event, "output", None):
+                                                    loop_summary = f"{event.summary}\n\n{event.output}"
+                                                break
+                                            elif isinstance(event, LoopErrorEvent):
+                                                loop_summary = f"[loop error] {event.error}"
+                                                break
+                                        else:
+                                            safe_print(UNVERIFIED_COMPLETION)
                                 await session.async_add_assistant_message(
                                     f"[Skill: {manifest.name}]\n{loop_summary or '(completed)'}"
                                 )
@@ -1258,17 +1264,22 @@ async def run_chat(args: argparse.Namespace, config: Config) -> int:
                     print("Usage: /goal <task description>")
                     continue
                 goal_text = parts[1].strip()
-                loop_summary = None
+                loop_summary = UNVERIFIED_COMPLETION
                 try:
                     with renderer.status_spinner("Running autonomous goal loop..."):
-                        async for event in session.run_loop(goal_text):
-                            renderer.render_loop_event(event, verbose=verbose)
-                            if isinstance(event, FinishEvent):
-                                loop_summary = event.summary
-                                if getattr(event, "output", None):
-                                    loop_summary = f"{event.summary}\n\n{event.output}"
-                            elif isinstance(event, LoopErrorEvent):
-                                loop_summary = f"[loop error] {event.error}"
+                        async with closing_loop_stream(session.run_loop(goal_text)) as events:
+                            async for event in events:
+                                renderer.render_loop_event(event, verbose=verbose)
+                                if isinstance(event, FinishEvent):
+                                    loop_summary = event.summary
+                                    if getattr(event, "output", None):
+                                        loop_summary = f"{event.summary}\n\n{event.output}"
+                                    break
+                                elif isinstance(event, LoopErrorEvent):
+                                    loop_summary = f"[loop error] {event.error}"
+                                    break
+                            else:
+                                safe_print(UNVERIFIED_COMPLETION)
                     await session.async_add_assistant_message(
                         f"[Autonomous Goal: {goal_text}]\n{loop_summary or '(completed)'}"
                     )
@@ -1291,18 +1302,23 @@ async def run_chat(args: argparse.Namespace, config: Config) -> int:
                     safe_print(
                         "[agent-loop] Multi-step task detected -- running Plan->Act->Reflect loop"
                     )
-                loop_summary = None
+                loop_summary = UNVERIFIED_COMPLETION
                 try:
                     with renderer.status_spinner("Thinking and planning steps..."):
-                        async for event in session.run_loop(expanded):
-                            renderer.render_loop_event(event, verbose=verbose)
-                            if isinstance(event, FinishEvent):
-                                if getattr(event, "output", None):
-                                    loop_summary = f"{event.summary}\n\n{event.output}"
-                                else:
-                                    loop_summary = event.summary
-                            elif isinstance(event, LoopErrorEvent):
-                                loop_summary = f"[loop error] {event.error}"
+                        async with closing_loop_stream(session.run_loop(expanded)) as events:
+                            async for event in events:
+                                renderer.render_loop_event(event, verbose=verbose)
+                                if isinstance(event, FinishEvent):
+                                    if getattr(event, "output", None):
+                                        loop_summary = f"{event.summary}\n\n{event.output}"
+                                    else:
+                                        loop_summary = event.summary
+                                    break
+                                elif isinstance(event, LoopErrorEvent):
+                                    loop_summary = f"[loop error] {event.error}"
+                                    break
+                            else:
+                                safe_print(UNVERIFIED_COMPLETION)
                     await session.async_add_assistant_message(loop_summary or "(loop completed)")
                 except LoopIterationLimitError as exc:
                     print(f"\n[agent-loop] Iteration limit reached: {exc}")
@@ -1534,13 +1550,14 @@ async def run_goal(args: argparse.Namespace, config: Config) -> int:
     )
 
     try:
-        async for event in loop.run():
-            renderer.render_loop_event(event, verbose=True)
-            if isinstance(event, FinishEvent):
-                return ExitCode.SUCCESS
-            if isinstance(event, LoopErrorEvent):
-                logger.error("Loop failed: %s", event.error)
-                return ExitCode.GENERAL_ERROR
+        async with closing_loop_stream(loop.run()) as events:
+            async for event in events:
+                renderer.render_loop_event(event, verbose=True)
+                if isinstance(event, FinishEvent):
+                    return ExitCode.SUCCESS
+                if isinstance(event, LoopErrorEvent):
+                    logger.error("Loop failed: %s", event.error)
+                    return ExitCode.GENERAL_ERROR
     except LoopIterationLimitError as exc:
         if renderer.is_rich_enabled:
             renderer.console.print(f"[bold red]❌ Limit Reached:[/bold red] {exc}")
@@ -1563,7 +1580,8 @@ async def run_goal(args: argparse.Namespace, config: Config) -> int:
         logger.error("Execution failed: %s", exc)
         return ExitCode.GENERAL_ERROR
 
-    return ExitCode.SUCCESS
+    logger.error(UNVERIFIED_COMPLETION)
+    return ExitCode.GENERAL_ERROR
 
 
 def _render_loop_event(event: object, *, verbose: bool) -> None:
@@ -1865,8 +1883,19 @@ async def run_mesh(args: argparse.Namespace, config: Config) -> int:
             print(f"--- Running step for workspace: [{ws_name}] ({ws_path}) ---")
             session = AgentSession(config=config)
             scoped_task = f"In workspace '{ws_name}' ({ws_path}): {task_str}"
-            async for _event in session.run_loop(scoped_task):
-                pass
+            completed = False
+            error = UNVERIFIED_COMPLETION
+            async with closing_loop_stream(session.run_loop(scoped_task)) as events:
+                async for event in events:
+                    if isinstance(event, FinishEvent):
+                        completed = True
+                        break
+                    if isinstance(event, LoopErrorEvent):
+                        error = f"[loop error] {event.error}"
+                        break
+            if not completed:
+                print(f"Workspace [{ws_name}]: {error}")
+                return ExitCode.GENERAL_ERROR
             print(f"Completed workspace: [{ws_name}]\n")
 
         return ExitCode.SUCCESS

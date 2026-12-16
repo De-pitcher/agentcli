@@ -14,7 +14,9 @@ from agentcli.agent.drift_detector import (
     PlanDriftDetector,
 )
 from agentcli.agent.events import (
+    LoopErrorEvent,
     LoopEvent,
+    ReflectEvent,
 )
 from agentcli.agent.loop import AgentLoop
 from agentcli.agent.protocols import ExecutorProtocol, PlannerProtocol, ReflectorProtocol
@@ -252,17 +254,32 @@ class TestAutoHealingManager:
 
 
 class MockFailingExecutor(ExecutorProtocol):
-    def __init__(self, tmp_path: Path) -> None:
+    def __init__(self, tmp_path: Path, *, recovery_success: bool) -> None:
         self.tmp_path = tmp_path
+        self.recovery_success = recovery_success
         self.call_count = 0
+        self.dispatched_agents: list[str] = []
 
     def list_tools(self) -> list[str]:
         return ["file_ops", "code_analyzer", "shell_execution"]
 
     async def execute(self, agent_type: str, payload: dict[str, Any]) -> SubAgentResult:
         self.call_count += 1
+        self.dispatched_agents.append(agent_type)
 
-        # Mutate file on attempt
+        if agent_type == "code_analyzer":
+            restored_content = (self.tmp_path / "module.py").read_text(encoding="utf-8")
+            assert restored_content == "initial clean code"
+            return SubAgentResult(
+                task_id="step-analysis",
+                agent_type=SubAgentType.CODE_ANALYZER,
+                success=self.recovery_success,
+                output={"restored_content": restored_content} if self.recovery_success else None,
+                error=None if self.recovery_success else "Recovery analysis failed",
+            )
+
+        # The two failed writes trigger rollback before analysis of the restored file.
+        assert agent_type == "file_ops"
         target_path = payload.get("path")
         if target_path:
             p = (self.tmp_path / target_path).resolve()
@@ -323,11 +340,16 @@ class MockSimpleReflector(ReflectorProtocol):
 
 class TestLoopAutoHealingIntegration:
     @pytest.mark.asyncio
-    async def test_loop_auto_healing_triggers_rollback_and_recovery(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize(
+        "recovery_success", [True, False], ids=["recovered", "failed-analysis"]
+    )
+    async def test_loop_auto_healing_triggers_rollback_and_recovery(
+        self, tmp_path: Path, recovery_success: bool
+    ) -> None:
         mod_file = tmp_path / "module.py"
         mod_file.write_text("initial clean code", encoding="utf-8")
 
-        executor = MockFailingExecutor(tmp_path)
+        executor = MockFailingExecutor(tmp_path, recovery_success=recovery_success)
         planner = MockRecoveryPlanner()
         reflector = MockSimpleReflector()
 
@@ -356,7 +378,19 @@ class TestLoopAutoHealingIntegration:
         assert "DriftDetectedEvent" in event_types
         assert "AutoHealingRollbackEvent" in event_types
         assert "StrategyRecoveryEvent" in event_types
-        assert "FinishEvent" in event_types
+        if recovery_success:
+            assert "FinishEvent" in event_types
+            assert "LoopErrorEvent" not in event_types
+        else:
+            assert "FinishEvent" not in event_types
+            assert sum(isinstance(event, LoopErrorEvent) for event in events) == 1
+            reflections = [event for event in events if isinstance(event, ReflectEvent)]
+            assert reflections[-1].decision == ReflectDecision.FAIL
+
+        assert executor.call_count == 3
+        assert executor.dispatched_agents == ["file_ops", "file_ops", "code_analyzer"]
+        assert planner.call_count == 2
+        assert reflector.iteration == 2
 
         # Verify auto-rollback restored original file
         assert mod_file.read_text(encoding="utf-8") == "initial clean code"

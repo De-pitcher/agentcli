@@ -2,11 +2,165 @@
 
 from __future__ import annotations
 
-from typing import Any
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
 
 from ..subagents.base import SubAgentResult
 
+if TYPE_CHECKING:
+    from .tasks import TaskManager
+
 NEGATIVE = {"failed", "killed", "timed_out", "cancelled", "unverified"}
+
+
+@dataclass(frozen=True)
+class ExecutionFact:
+    """A registry-captured fact, never reconstructed from tool metadata."""
+
+    result_id: int
+    task_key: tuple[int, str] | None
+    outcome: str
+
+
+@dataclass
+class DispatchCapture:
+    """Bound evidence retained only during one owned executor invocation."""
+
+    owner_id: str
+    facts: list[ExecutionFact] = field(default_factory=list)
+    overflow: bool = False
+
+    def add(self, fact: ExecutionFact) -> None:
+        if len(self.facts) >= 128:
+            self.overflow = True
+        else:
+            self.facts.append(fact)
+
+
+active_capture: ContextVar[DispatchCapture | None] = ContextVar(
+    "agentcli_completion_capture", default=None
+)
+
+
+def capture_rejection(result: SubAgentResult) -> None:
+    """Record that registry validation rejected a call before execution."""
+    capture = active_capture.get()
+    if capture is not None:
+        capture.add(ExecutionFact(id(result), None, "not_executed"))
+
+
+def capture_execution(
+    result: SubAgentResult,
+    name: str,
+    operation: str,
+    payload: dict[str, Any],
+    manager: TaskManager,
+) -> None:
+    """Copy process facts before exposing the result to loop consumers."""
+    capture = active_capture.get()
+    if capture is None:
+        return
+    output = result.output if isinstance(result.output, dict) else {}
+    if name == "shell_execution" and payload.get("command"):
+        code = output.get("returncode")
+        if result.success is not True or (type(code) is int and code != 0):
+            outcome = "failed"
+        elif output.get("truncated", False) is not False:
+            outcome = "incomplete"
+        elif type(code) is int and code == 0:
+            outcome = "completed"
+        else:
+            outcome = "unverified"
+        capture.add(ExecutionFact(id(result), None, outcome))
+    elif name == "task_manager" and operation != "list":
+        identity = output.get("id", output.get("task_id", payload.get("task_id")))
+        task = manager.get_task(identity) if isinstance(identity, str) else None
+        key = (id(manager), identity) if isinstance(identity, str) else None
+        outcome = "unverified"
+        if (
+            task is not None
+            and task.id == identity
+            and task.owner_run_id == capture.owner_id
+            and task.process is not None
+            and (operation == "run" or payload.get("task_id") == identity)
+        ):
+            code = output.get("returncode")
+            state = output.get("status")
+            consistent = (
+                result.success is True
+                and state == task.status
+                and type(code) is type(task.returncode)
+                and code == task.returncode
+            )
+            if task.status in {"failed", "killed", "timed_out", "cancelled"}:
+                outcome = "failed"
+            elif task.truncated or output.get("truncated", False) is not False:
+                outcome = "incomplete"
+            elif operation == "send_input":
+                # Stdin delivery acknowledges transport, not process completion.
+                # Even if the child exits during drain, require a terminal observation.
+                if (
+                    result.success is True
+                    and output.get("success") is True
+                    and output.get("task_id") == task.id
+                    and task.status in {"running", "completed"}
+                ):
+                    outcome = "running"
+            elif consistent and state == "completed" and type(code) is int and code == 0:
+                outcome = "completed"
+            elif consistent and state == "running" and code is None:
+                outcome = "running"
+        capture.add(ExecutionFact(id(result), key, outcome))
+
+
+class CompletionTracker:
+    """Keep process obligations across replans without retaining tool output."""
+
+    def __init__(self) -> None:
+        self._pending: set[tuple[int, str]] = set()
+        self._error: str | None = None
+
+    def observe(
+        self,
+        name: str,
+        payload: dict[str, Any],
+        result: SubAgentResult,
+        capture: DispatchCapture,
+    ) -> None:
+        known_process = (name == "shell_execution" and bool(payload.get("command"))) or (
+            name == "task_manager" and str(payload.get("action", "list")).lower() != "list"
+        )
+        if capture.overflow or (
+            known_process and not any(fact.result_id == id(result) for fact in capture.facts)
+        ):
+            self._error = "Task completion is unverified: trusted execution evidence is missing."
+        for fact in capture.facts:
+            if fact.outcome == "not_executed":
+                continue
+            if fact.outcome == "completed":
+                if fact.task_key is not None:
+                    self._pending.discard(fact.task_key)
+            elif fact.outcome == "running" and fact.task_key is not None:
+                if len(self._pending) >= 128:
+                    self._error = "Task completion is unverified: execution evidence limit reached."
+                else:
+                    self._pending.add(fact.task_key)
+            elif fact.outcome == "failed":
+                self._error = "Task completion was not successful: execution failed or was stopped."
+            elif fact.outcome == "incomplete":
+                self._error = "Task completion is unverified: execution evidence is incomplete."
+            else:
+                self._error = (
+                    "Task completion is unverified: execution ownership or outcome is unconfirmed."
+                )
+
+    def error(self) -> str | None:
+        if self._error is not None:
+            return self._error
+        if self._pending:
+            return "The job started, but I couldn't verify that it finished. Task completion is unverified."
+        return None
 
 
 def annotate(

@@ -33,6 +33,7 @@ from prompt_toolkit.layout.menus import CompletionsMenu
 from prompt_toolkit.styles import Style
 
 from .. import __version__
+from ..agent.outcome import UNVERIFIED_COMPLETION, closing_loop_stream
 from .prompt import SlashAndFileCompleter, resolve_slash_command
 
 if TYPE_CHECKING:
@@ -924,49 +925,62 @@ class TUIApplication:
 
         spinner_task = asyncio.create_task(_spinner_loop())
         try:
+            completion_received = False
+            loop_error: str | None = None
             self.add_subagent_event("planner", f"Planning goal: {goal_text[:40]}...")
-            async for event in self.session.run_loop(goal_text):
-                from ..agent.events import (
-                    FinishEvent,
-                    PlanEvent,
-                    ReflectEvent,
-                    StepResultEvent,
-                    StepStartEvent,
-                )
+            async with closing_loop_stream(self.session.run_loop(goal_text)) as events:
+                async for event in events:
+                    from ..agent.events import (
+                        FinishEvent,
+                        LoopErrorEvent,
+                        PlanEvent,
+                        ReflectEvent,
+                        StepResultEvent,
+                        StepStartEvent,
+                    )
 
-                if isinstance(event, PlanEvent):
-                    self.add_subagent_event("planner", f"Plan generated: {len(event.plan)} step(s)")
-                elif isinstance(event, StepStartEvent):
-                    payload_summary = str(
-                        event.payload.get("operation")
-                        or event.payload.get("query")
-                        or event.payload.get("file")
-                        or ""
-                    )
-                    self.add_subagent_event(
-                        str(event.agent_type),
-                        f"Executing step {event.step_index}: {payload_summary[:35]}",
-                    )
-                elif isinstance(event, StepResultEvent):
-                    is_ok = bool(event.result and event.result.success)
-                    agent_name = (
-                        event.result.agent_type.value
-                        if event.result and hasattr(event.result.agent_type, "value")
-                        else "step"
-                    )
-                    st = "Done" if is_ok else "Failed"
-                    self.add_subagent_event(agent_name, f"{st} ({event.duration_seconds:.1f}s)")
-                elif isinstance(event, ReflectEvent):
-                    self.add_subagent_event(
-                        "reflector", f"Decision: {event.decision} - {event.reason[:30]}"
-                    )
-                elif isinstance(event, FinishEvent):
-                    self.add_message(
-                        "assistant", f"🎯 **Goal Accomplished**\n\n{event.summary}", t_now
-                    )
+                    if isinstance(event, PlanEvent):
+                        self.add_subagent_event("planner", f"Plan generated: {len(event.plan)} step(s)")
+                    elif isinstance(event, StepStartEvent):
+                        payload_summary = str(
+                            event.payload.get("operation")
+                            or event.payload.get("query")
+                            or event.payload.get("file")
+                            or ""
+                        )
+                        self.add_subagent_event(
+                            str(event.agent_type),
+                            f"Executing step {event.step_index}: {payload_summary[:35]}",
+                        )
+                    elif isinstance(event, StepResultEvent):
+                        is_ok = bool(event.result and event.result.success)
+                        agent_name = (
+                            event.result.agent_type.value
+                            if event.result and hasattr(event.result.agent_type, "value")
+                            else "step"
+                        )
+                        st = "Done" if is_ok else "Failed"
+                        self.add_subagent_event(agent_name, f"{st} ({event.duration_seconds:.1f}s)")
+                    elif isinstance(event, ReflectEvent):
+                        self.add_subagent_event(
+                            "reflector", f"Decision: {event.decision} - {event.reason[:30]}"
+                        )
+                    elif isinstance(event, LoopErrorEvent):
+                        loop_error = f"[loop error] {event.error}"
+                        break
+                    elif isinstance(event, FinishEvent):
+                        completion_received = True
+                        self.add_message(
+                            "assistant", f"🎯 **Goal Accomplished**\n\n{event.summary}", t_now
+                        )
+                        break
+            if not completion_received:
+                self.add_message("error", loop_error or UNVERIFIED_COMPLETION, t_now)
             await self._sync_telemetry()
             self.state.status_line = (
                 "Ready. [Tab] Switch Focus | [Ctrl+O] Diffs | [Ctrl+Y]/[F2] History | [Ctrl+C] Exit"
+                if completion_received
+                else "Goal ended without verified completion."
             )
         except asyncio.CancelledError:
             self.add_message("system", "Goal execution cancelled by user.", t_now)
