@@ -36,6 +36,7 @@ from ..routing.router import Router
 from ..subagents.base import SubAgentResult, SubAgentTask, SubAgentType
 from ..subagents.planner import PlannerAgent
 from ._invocation import InvocationLifecycle
+from ._launch import LaunchScope, invocation_launch
 from .attempts import AttemptLedger
 from .drift_detector import DriftSeverity, PlanDriftDetector
 from .events import (
@@ -169,20 +170,39 @@ class AgentLoop:
         try:
             if os.environ.get("AGENTCLI_INVOCATION_LIFECYCLE") == "1":
                 self._invocation_lifecycle = InvocationLifecycle(uuid.uuid4().hex)
+                if type(self.registry) is ToolRegistry:
+                    manager = self.registry.context.tasks
+                    factory = self.registry._factories.get("task_manager")
+                    if (
+                        manager is not None
+                        and self.registry._builtin_factories.get("task_manager") is factory
+                    ):
+                        self._invocation_lifecycle.launch_scope = LaunchScope(
+                            manager, self._invocation_lifecycle.owner_id
+                        )
             async with aclosing(self._run_impl()) as events:
-                while True:
+                try:
+                    while True:
+                        if self._invocation_lifecycle is not None:
+                            self._invocation_lifecycle.check_cancelled()
+                        try:
+                            event = await anext(events)
+                        except StopAsyncIteration:
+                            break
+                        if self._invocation_lifecycle is not None:
+                            self._invocation_lifecycle.check_cancelled()
+                        yield event
+                except asyncio.CancelledError:
                     if self._invocation_lifecycle is not None:
-                        self._invocation_lifecycle.check_cancelled()
-                    try:
-                        event = await anext(events)
-                    except StopAsyncIteration:
-                        break
-                    if self._invocation_lifecycle is not None:
-                        self._invocation_lifecycle.check_cancelled()
-                    yield event
+                        self._invocation_lifecycle.cancel()
+                    raise
         finally:
-            self._invocation_lifecycle = None
-            self._active_invocation = False
+            try:
+                if self._invocation_lifecycle is not None:
+                    await self._invocation_lifecycle.close_launches()
+            finally:
+                self._invocation_lifecycle = None
+                self._active_invocation = False
 
     async def _run_impl(self) -> AsyncGenerator[LoopEvent, None]:
         """Internal generator-based implementation."""
@@ -649,7 +669,16 @@ class AgentLoop:
                                 injected=True,
                                 trusted_builtin=False,
                             )
-                        result = await self.registry.execute(agent_type, payload)
+                        scope = (
+                            self._invocation_lifecycle.launch_scope
+                            if self._invocation_lifecycle
+                            else None
+                        )
+                        launch_token = invocation_launch.set(scope)
+                        try:
+                            result = await self.registry.execute(agent_type, payload)
+                        finally:
+                            invocation_launch.reset(launch_token)
                     except Exception:
                         failed = SubAgentResult(
                             "loop-error", self._safe_subagent_type(agent_type), False

@@ -89,17 +89,27 @@ async def test_stop_retains_terminal_record(tmp_path: Path, mode: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_reader_cancelled_before_entry_requires_shutdown_rescue(tmp_path: Path) -> None:
+async def test_reader_cancelled_before_entry_requires_shutdown_rescue(
+    tmp_path: Path,
+) -> None:
     manager = TaskManager(policy=RunPolicy(root=tmp_path, allow_execution=True))
     task: BackgroundTask | None = None
     try:
         # start_task schedules the reader immediately before returning without another await.
         task = await manager.start_task(command("input()"))
         assert (await manager.kill_task(task.id))["success"]
-        assert task._reader_task is not None and task._reader_task.cancelled()
-        assert task.status == "killed"
-        assert task.process is not None and task.process.returncode is None
-        assert task.end_time is None and task.returncode is None
+        import os
+
+        if os.environ.get("AGENTCLI_INVOCATION_LIFECYCLE") == "1":
+            assert task._reader_task is not None and task._reader_task.done()
+            assert task.status == "killed"
+            assert task.process is not None and task.process.returncode is not None
+            assert task.end_time is not None and task.returncode is not None
+        else:
+            assert task._reader_task is not None and task._reader_task.cancelled()
+            assert task.status == "killed"
+            assert task.process is not None and task.process.returncode is None
+            assert task.end_time is None and task.returncode is None
     finally:
         await asyncio.wait_for(manager.cleanup_all(), 10)
         if task is not None:

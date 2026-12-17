@@ -7,6 +7,8 @@ import logging
 from collections.abc import Awaitable, Callable
 from typing import Any, TypeVar
 
+from ._launch import LaunchScope
+
 T = TypeVar("T")
 
 logger = logging.getLogger(__name__)
@@ -18,6 +20,7 @@ class InvocationLifecycle:
     def __init__(self, owner_id: str) -> None:
         self.owner_id = owner_id
         self.tasks: list[asyncio.Task[Any]] = []
+        self.launch_scope: LaunchScope | None = None
         self._cancelled = False
         self._stage_timeout: asyncio.Timeout | None = None
 
@@ -68,12 +71,25 @@ class InvocationLifecycle:
         if self._cancelled:
             return
         self._cancelled = True
+        if self.launch_scope is not None:
+            self.launch_scope.closed = True
         scope = self._stage_timeout
         if scope is not None and not scope.expired():
             scope.reschedule(asyncio.get_running_loop().time())
         for task in list(self.tasks):
             if not task.done() and not task.cancelling():
                 task.cancel()
+
+    async def close_launches(self) -> None:
+        if not self._cancelled or self.launch_scope is None:
+            return
+        cleanup = asyncio.create_task(self.launch_scope.close())
+        while not cleanup.done():
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                continue
+        await cleanup
 
     async def drain(self) -> None:
         for task in list(self.tasks):

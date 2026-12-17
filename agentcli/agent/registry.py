@@ -25,7 +25,10 @@ import re
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from ._launch import LaunchScope
 
 from ..contracts import ToolSpec, check_schema, validate
 from ..policy import active_policy
@@ -300,6 +303,9 @@ class ToolRegistry:
         token = active_policy.set(self.context.policy)
         usage_token = active_ledger.set(self.context.ledger)
         dispatched = False
+        admitted_scope: LaunchScope | None = None
+        admitted_records = 0
+        admitted_starts = 0
         try:
             async with asyncio.timeout(self.context.policy.timeout_seconds):
                 validate(payload, {"type": "object"})
@@ -324,7 +330,25 @@ class ToolRegistry:
                     )
                 agent = factory()
                 dispatched = True
-                result: SubAgentResult = await agent.run(task)
+                from ._launch import admitted_launch, invocation_launch
+
+                scope = invocation_launch.get()
+                authorized = (
+                    scope is not None
+                    and agent_type == SubAgentType.TASK_MANAGER.value
+                    and self._builtin_factories.get(agent_type) is factory
+                    and type(agent) is TaskManagerAgent
+                    and scope.manager is agent.task_manager
+                )
+                launch_token = admitted_launch.set(scope if authorized else None)
+                if authorized and scope is not None:
+                    admitted_scope = scope
+                    admitted_records = len(scope.records)
+                    admitted_starts = len(scope.starts)
+                try:
+                    result: SubAgentResult = await agent.run(task)
+                finally:
+                    admitted_launch.reset(launch_token)
                 from .evidence import annotate, capture_execution
 
                 capture_execution(
@@ -344,6 +368,8 @@ class ToolRegistry:
                 )
                 return result
         except Exception as exc:  # noqa: BLE001
+            if isinstance(exc, TimeoutError) and admitted_scope is not None:
+                await admitted_scope.settle_from(admitted_records, admitted_starts)
             logger.warning("ToolRegistry: tool '%s' raised unexpectedly: %s", agent_type, exc)
             result = SubAgentResult(
                 task_id=task.id,

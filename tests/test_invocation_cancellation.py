@@ -396,6 +396,7 @@ async def test_cancelled_stage_cannot_suppress_cancellation(
             entered.set()
             try:
                 await asyncio.Event().wait()
+                raise AssertionError("unreachable")
             except asyncio.CancelledError:
                 if error:
                     raise RuntimeError("cleanup failed") from None
@@ -481,6 +482,7 @@ async def test_cancelled_reflection_does_not_fallback(
             entered.set()
             try:
                 await asyncio.Event().wait()
+                raise AssertionError("unreachable")
             except asyncio.CancelledError:
                 if error:
                     raise RuntimeError("reflect cleanup failed") from None
@@ -639,6 +641,7 @@ async def test_executor_cannot_suppress_external_cancellation(
             entered.set()
             try:
                 await asyncio.Event().wait()
+                raise AssertionError("unreachable")
             except asyncio.CancelledError:
                 if error:
                     raise RuntimeError("executor cleanup failed") from None
