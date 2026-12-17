@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import os
 import re
 import time
 import uuid
@@ -33,6 +34,7 @@ from ..openrouter_client import OpenRouterError, RateLimitedError
 from ..routing.router import Router
 from ..subagents.base import SubAgentResult, SubAgentTask, SubAgentType
 from ..subagents.planner import PlannerAgent
+from ._invocation import InvocationLifecycle
 from .attempts import AttemptLedger
 from .drift_detector import DriftSeverity, PlanDriftDetector
 from .events import (
@@ -136,9 +138,13 @@ class AgentLoop:
         self._running_tasks: list[asyncio.Task[Any]] = []
         self._start_time: float | None = None
         self._active_invocation = False
+        self._invocation_lifecycle: InvocationLifecycle | None = None
 
     def cancel(self) -> None:
         """Explicitly cancel in-flight tasks in this loop run."""
+        if self._invocation_lifecycle is not None:
+            self._invocation_lifecycle.cancel()
+            return
         for task in list(self._running_tasks):
             if not task.done():
                 task.cancel()
@@ -160,10 +166,13 @@ class AgentLoop:
             return
         self._active_invocation = True
         try:
+            if os.environ.get("AGENTCLI_INVOCATION_LIFECYCLE") == "1":
+                self._invocation_lifecycle = InvocationLifecycle(uuid.uuid4().hex)
             async with aclosing(self._run_impl()) as events:
                 async for event in events:
                     yield event
         finally:
+            self._invocation_lifecycle = None
             self._active_invocation = False
 
     async def _run_impl(self) -> AsyncGenerator[LoopEvent, None]:
@@ -175,7 +184,8 @@ class AgentLoop:
         self._start_time = time.monotonic()
         attempts = AttemptLedger()
         completion = CompletionTracker()
-        owner_id = uuid.uuid4().hex
+        lifecycle = self._invocation_lifecycle
+        owner_id = lifecycle.owner_id if lifecycle is not None else uuid.uuid4().hex
 
         try:
             for iteration in range(1, self.max_iterations + 1):
@@ -614,11 +624,17 @@ class AgentLoop:
 
             coro = dispatch()
             task: asyncio.Task[SubAgentResult] = asyncio.ensure_future(coro)
-            self._running_tasks.append(task)
+            lifecycle = self._invocation_lifecycle
+            if lifecycle is not None:
+                lifecycle.register(task)
+            else:
+                self._running_tasks.append(task)
             try:
                 result = await task
             finally:
-                if task in self._running_tasks:
+                if lifecycle is not None:
+                    lifecycle.unregister(task)
+                elif task in self._running_tasks:
                     self._running_tasks.remove(task)
             return result
         except (OpenRouterError, RateLimitedError) as exc:
@@ -646,6 +662,9 @@ class AgentLoop:
 
     async def _cancel_running_tasks(self) -> None:
         """Cancel any in-flight asyncio tasks on loop exit."""
+        if self._invocation_lifecycle is not None:
+            await self._invocation_lifecycle.drain()
+            return
         for task in list(self._running_tasks):
             if not task.done():
                 task.cancel()
@@ -653,8 +672,8 @@ class AgentLoop:
                     await task
                 except asyncio.CancelledError:
                     pass  # Expected — task was successfully cancelled.
-                except BaseException as exc:  # noqa: BLE001
-                    logger.debug("Unexpected error cancelling loop task: %s", exc)
+                except BaseException:  # noqa: BLE001
+                    logger.debug("Unexpected error cancelling loop task")
         self._running_tasks.clear()
 
     @staticmethod
