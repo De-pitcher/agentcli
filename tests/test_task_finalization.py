@@ -28,9 +28,12 @@ async def ready(task: BackgroundTask) -> None:
             await asyncio.sleep(0.01)
 
 
-@pytest.fixture(params=["0", "1"], autouse=True)
+@pytest.fixture(params=["0", "1", None], autouse=True)
 def lifecycle_flag(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("AGENTCLI_INVOCATION_LIFECYCLE", str(request.param))
+    if request.param is None:
+        monkeypatch.delenv("AGENTCLI_INVOCATION_LIFECYCLE", raising=False)
+    else:
+        monkeypatch.setenv("AGENTCLI_INVOCATION_LIFECYCLE", str(request.param))
 
 
 @pytest.mark.asyncio
@@ -98,9 +101,9 @@ async def test_reader_cancelled_before_entry_requires_shutdown_rescue(
         # start_task schedules the reader immediately before returning without another await.
         task = await manager.start_task(command("input()"))
         assert (await manager.kill_task(task.id))["success"]
-        import os
+        from agentcli.agent._invocation import invocation_lifecycle_enabled
 
-        if os.environ.get("AGENTCLI_INVOCATION_LIFECYCLE") == "1":
+        if invocation_lifecycle_enabled():
             assert task._reader_task is not None and task._reader_task.done()
             assert task.status == "killed"
             assert task.process is not None and task.process.returncode is not None
@@ -115,3 +118,24 @@ async def test_reader_cancelled_before_entry_requires_shutdown_rescue(
         if task is not None:
             assert task.process is not None and task.process.returncode is not None
             assert task.end_time is not None
+
+
+@pytest.mark.asyncio
+async def test_invocation_lifecycle_default_enabled_and_zero_rolls_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agentcli.agent._invocation import invocation_lifecycle_enabled
+
+    monkeypatch.delenv("AGENTCLI_INVOCATION_LIFECYCLE", raising=False)
+    assert invocation_lifecycle_enabled() is True
+    manager = TaskManager(policy=RunPolicy(root=tmp_path, allow_execution=True))
+    try:
+        default_task = await manager.start_task(command("print('ready', flush=True); input()"))
+        assert id(default_task) in manager._finalizers
+
+        monkeypatch.setenv("AGENTCLI_INVOCATION_LIFECYCLE", "0")
+        assert invocation_lifecycle_enabled() is False
+        legacy_task = await manager.start_task(command("print('ready', flush=True); input()"))
+        assert id(legacy_task) not in manager._finalizers
+    finally:
+        await manager.cleanup_all()

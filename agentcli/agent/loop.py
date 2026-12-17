@@ -22,7 +22,6 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
-import os
 import re
 import time
 import uuid
@@ -35,7 +34,7 @@ from ..openrouter_client import OpenRouterError, RateLimitedError
 from ..routing.router import Router
 from ..subagents.base import SubAgentResult, SubAgentTask, SubAgentType
 from ..subagents.planner import PlannerAgent
-from ._invocation import InvocationLifecycle
+from ._invocation import InvocationLifecycle, invocation_lifecycle_enabled
 from ._launch import LaunchScope, invocation_launch
 from .attempts import AttemptLedger
 from .drift_detector import DriftSeverity, PlanDriftDetector
@@ -168,7 +167,7 @@ class AgentLoop:
             return
         self._active_invocation = True
         try:
-            if os.environ.get("AGENTCLI_INVOCATION_LIFECYCLE") == "1":
+            if invocation_lifecycle_enabled():
                 self._invocation_lifecycle = InvocationLifecycle(uuid.uuid4().hex)
                 if type(self.registry) is ToolRegistry:
                     manager = self.registry.context.tasks

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from collections.abc import Awaitable, Callable
 from typing import Any, TypeVar
 
@@ -12,6 +13,14 @@ from ._launch import LaunchScope
 T = TypeVar("T")
 
 logger = logging.getLogger(__name__)
+
+
+def invocation_lifecycle_enabled() -> bool:
+    """Return whether invocation-scoped lifecycle ownership is active.
+
+    Enabled by default; set ``AGENTCLI_INVOCATION_LIFECYCLE=0`` for instant rollback.
+    """
+    return os.environ.get("AGENTCLI_INVOCATION_LIFECYCLE", "1").strip() != "0"
 
 
 class InvocationLifecycle:

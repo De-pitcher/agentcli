@@ -212,6 +212,7 @@ cli.load_config = lambda *args, **kwargs: config
 session = MagicMock()
 session.initialize_mcp = AsyncMock()
 session.auto_ground_workspace = AsyncMock(return_value='')
+session.aclose = AsyncMock()
 cli.AgentSession = lambda **kwargs: session
 class ControlledLoop:
     def __init__(self, **kwargs):

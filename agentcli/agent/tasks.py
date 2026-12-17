@@ -136,7 +136,9 @@ class TaskManager:
         if scope is not None:
             scope.admit(self, task)
         self._tasks[task.id] = task
-        if scope is not None or os.environ.get("AGENTCLI_INVOCATION_LIFECYCLE") == "1":
+        from ._invocation import invocation_lifecycle_enabled
+
+        if scope is not None or invocation_lifecycle_enabled():
             self._finalizers[id(task)] = _Finalization(task)
 
         async def acquire() -> None:
