@@ -284,7 +284,7 @@ class MockFailingExecutor(ExecutorProtocol):
         if target_path:
             p = (self.tmp_path / target_path).resolve()
             p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text("bad code that fails build", encoding="utf-8")
+            p.write_text(payload["content"], encoding="utf-8")
 
         return SubAgentResult(
             task_id="step-fail",
@@ -306,8 +306,8 @@ class MockRecoveryPlanner(PlannerProtocol):
 
         if self.call_count == 1:
             plan = [
-                {"agent_type": "file_ops", "payload": {"path": "module.py", "op": "write"}},
-                {"agent_type": "file_ops", "payload": {"path": "module.py", "op": "write"}},
+                {"agent_type": "file_ops", "payload": {"path": "module.py", "operation": "write", "content": "bad attempt one"}},
+                {"agent_type": "file_ops", "payload": {"path": "module.py", "operation": "write", "content": "bad attempt two"}},
             ]
         else:
             plan = [

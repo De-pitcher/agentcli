@@ -33,6 +33,7 @@ from ..openrouter_client import OpenRouterError, RateLimitedError
 from ..routing.router import Router
 from ..subagents.base import SubAgentResult, SubAgentTask, SubAgentType
 from ..subagents.planner import PlannerAgent
+from .attempts import AttemptLedger
 from .drift_detector import DriftSeverity, PlanDriftDetector
 from .events import (
     AutoHealingRollbackEvent,
@@ -53,7 +54,6 @@ from .registry import ToolRegistry
 from .rollback import AutoHealingManager
 
 logger = logging.getLogger(__name__)
-
 
 
 class LoopIterationLimitError(Exception):
@@ -124,12 +124,8 @@ class AgentLoop:
         self.max_cost_usd = max_cost_usd
         self.cumulative_cost_usd: float = 0.0
 
-        self.drift_detector = (
-            drift_detector if drift_detector is not None else PlanDriftDetector()
-        )
-        self.auto_healing = (
-            auto_healing if auto_healing is not None else AutoHealingManager()
-        )
+        self.drift_detector = drift_detector if drift_detector is not None else PlanDriftDetector()
+        self.auto_healing = auto_healing if auto_healing is not None else AutoHealingManager()
         self._recovery_guidance: str | None = None
 
         # If using default PlannerAgent, pass config for LLM-based planning
@@ -140,7 +136,6 @@ class AgentLoop:
         self._running_tasks: list[asyncio.Task[Any]] = []
         self._start_time: float | None = None
         self._active_invocation = False
-
 
     def cancel(self) -> None:
         """Explicitly cancel in-flight tasks in this loop run."""
@@ -178,6 +173,7 @@ class AgentLoop:
         is_replan = False
         outcome: ReflectOutcome | None = None
         self._start_time = time.monotonic()
+        attempts = AttemptLedger()
         completion = CompletionTracker()
         owner_id = uuid.uuid4().hex
 
@@ -226,9 +222,7 @@ class AgentLoop:
                     # Auto-healing snapshot capture before mutation
                     step_snapshot_id = ""
                     path_to_snapshot = (
-                        payload.get("path")
-                        or payload.get("file")
-                        or payload.get("target")
+                        payload.get("path") or payload.get("file") or payload.get("target")
                     )
                     if path_to_snapshot and self.auto_healing.is_enabled:
                         step_snapshot_id = self.auto_healing.take_snapshot(
@@ -248,8 +242,13 @@ class AgentLoop:
 
                     t0 = time.monotonic()
                     result = await self._execute_step(
-                        agent_type, payload, iteration, completion, owner_id
+                        agent_type, payload, iteration, completion, owner_id, attempts
                     )
+                    if attempts.refusal is not None:
+                        yield LoopErrorEvent(
+                            iteration=iteration, run_id=self.run_id, error=attempts.refusal
+                        )
+                        return
                     step_duration = time.monotonic() - t0
                     step_results.append(result)
                     self._all_results.append(result)
@@ -273,7 +272,6 @@ class AgentLoop:
                             self.auto_healing.rollback_to_snapshot(step_snapshot_id)
                     else:
                         self.auto_healing.reset_consecutive_failures()
-
 
                     # Accumulate estimated step cost if model specified
                     model_used = payload.get("model", "")
@@ -353,7 +351,6 @@ class AgentLoop:
                                 alternative_actions=drift_report.reasons,
                                 diagnostics=f"Score: {drift_report.drift_score}, Cycle: {drift_report.cycle_signature}",
                             )
-
 
                     if (
                         self.max_cost_usd is not None
@@ -452,6 +449,7 @@ class AgentLoop:
             )
 
         finally:
+            attempts.close()
             await self._cancel_running_tasks()
 
     # ------------------------------------------------------------------
@@ -530,7 +528,6 @@ class AgentLoop:
         if context_parts:
             payload["context"] = "\n\n".join(context_parts)
 
-
         task = SubAgentTask(
             agent_type=SubAgentType.PLANNER,
             payload=payload,
@@ -549,6 +546,7 @@ class AgentLoop:
         iteration: int,
         completion: CompletionTracker,
         owner_id: str,
+        attempts: AttemptLedger,
     ) -> SubAgentResult:
         """Execute a single step via the Executor registry.
 
@@ -564,13 +562,42 @@ class AgentLoop:
         try:
 
             async def dispatch() -> SubAgentResult:
+                from ..contracts import ToolSpec
                 from ..runtime import active_run_id
+                from .attempts import active_attempts
+                from .registry import ToolRegistry
 
+                attempt_token = active_attempts.set(attempts)
                 capture = DispatchCapture(owner_id)
                 capture_token = active_capture.set(capture)
                 owner_token = active_run_id.set(owner_id)
                 try:
                     try:
+                        if not (
+                            isinstance(self.registry, ToolRegistry)
+                            and getattr(type(self.registry), "execute", None)
+                            is ToolRegistry.execute
+                        ):
+                            from ..tools_schema import TOOL_DEFINITIONS
+
+                            observations: Any = getattr(
+                                self.registry, "observation_tools", frozenset()
+                            )
+                            observation = (
+                                type(observations) is frozenset and agent_type in observations
+                            )
+                            attempts.admit(
+                                ToolSpec(
+                                    agent_type,
+                                    "",
+                                    {},
+                                    builtin=agent_type in TOOL_DEFINITIONS,
+                                    effect="observation" if observation else "unknown",
+                                ),
+                                payload,
+                                injected=True,
+                                trusted_builtin=False,
+                            )
                         result = await self.registry.execute(agent_type, payload)
                     except Exception:
                         failed = SubAgentResult(
@@ -581,6 +608,7 @@ class AgentLoop:
                     completion.observe(agent_type, payload, result, capture)
                     return result
                 finally:
+                    active_attempts.reset(attempt_token)
                     active_run_id.reset(owner_token)
                     active_capture.reset(capture_token)
 

@@ -183,6 +183,7 @@ def _make_loop(
     )
 
     mock_registry = MagicMock()
+    mock_registry.observation_tools = frozenset({"file_ops"})
     mock_registry.execute = AsyncMock(return_value=execute_result)
     mock_registry._safe_type = ToolRegistry._safe_type  # keep the static method
 
@@ -241,7 +242,12 @@ class TestAgentLoopReplanPath:
             call_count += 1
             return resp
 
-        loop, mock_planner, _, mock_reflector = _make_loop(max_iterations=3)
+        loop, mock_planner, _, mock_reflector = _make_loop(
+            max_iterations=3,
+            plan=[
+                {"agent_type": "file_ops", "payload": {"operation": "read", "path": "fixture.txt"}}
+            ],
+        )
         mock_reflector.reflect = MagicMock(side_effect=reflect_side)
 
         events = await _collect(loop)
@@ -287,7 +293,12 @@ class TestAgentLoopRetryPath:
             call_count += 1
             return resp
 
-        loop, mock_planner, mock_registry, mock_reflector = _make_loop(max_iterations=3)
+        loop, mock_planner, mock_registry, mock_reflector = _make_loop(
+            max_iterations=3,
+            plan=[
+                {"agent_type": "file_ops", "payload": {"operation": "read", "path": "fixture.txt"}}
+            ],
+        )
         mock_reflector.reflect = MagicMock(side_effect=reflect_side)
 
         events = await _collect(loop)
@@ -307,7 +318,12 @@ class TestAgentLoopIterationCeiling:
     @pytest.mark.asyncio
     async def test_raises_limit_error_on_ceiling(self) -> None:
         """A misbehaving reflector that always returns RETRY must be stopped."""
-        loop, _, _, mock_reflector = _make_loop(max_iterations=3)
+        loop, _, _, mock_reflector = _make_loop(
+            max_iterations=3,
+            plan=[
+                {"agent_type": "file_ops", "payload": {"operation": "read", "path": "fixture.txt"}}
+            ],
+        )
         mock_reflector.reflect = MagicMock(
             return_value=ReflectOutcome(ReflectDecision.RETRY, "keep going")
         )

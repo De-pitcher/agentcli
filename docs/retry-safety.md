@@ -1,0 +1,19 @@
+# Agent operation retry safety
+
+Each AgentLoop invocation remembers admitted operations in private bounded memory. Equivalent non-repeatable requests are refused after the first admitted attempt, including after timeout, tool failure, rollback, or replanning. Refusal ends the loop with an explicit error and does not cause another rollback. Observations may still repeat.
+
+Validation and authorization precede reservation in the concrete registry. A rejected request can be corrected before an attempt is admitted. Unknown custom tools are non-repeatable by default. Trusted registrations may explicitly declare effect="observation". Outside an AgentLoop, standalone registry calls retain their existing behavior.
+
+File write and create aliases share identity, including default content and encoding and normalized paths. Task launch aliases and working-directory defaults share identity. Timeout and routing fields do not establish a new built-in operation. Shell commands are conservatively treated as execution, including commands whose names resemble reads.
+
+Reservations contain SHA-256 digests and no retained command text or file contents. Each invocation holds at most 1024 reservations. Oversize or unserializable identities fail closed. Injected executors and inner concrete registry dispatches have separate reservation namespaces, so a wrapper cannot use a single outer admission for repeated inner mutations.
+
+This is an invocation-local safeguard, with no persistence or cross-run exactly-once guarantee. Different requests can still have equivalent effects. Arbitrary shell-command equivalence and equivalent effects across different tools are outside this contract. A changed file payload is a distinct operation. An uncertain previous effect may need human inspection before a new invocation. The safeguard does not redesign cancellation, provider retry logic, or distributed transactions.
+
+Observation repeatability depends on the actual default registry factory. Replacing a factory under a built-in name does not grant that classification. Injected executors must explicitly expose a trusted `observation_tools` frozenset of names to opt in. Unknown implementations otherwise require admission even when their names resemble reads.
+
+The ledger rejects any dispatch after a refusal or after its invocation closes, including inherited async contexts. Before serialization it checks at most 4096 values/keys, 24 nesting levels and 1048576 UTF-8 bytes. Shell and background launch identities use the actual platform argument parsing and normalized working-directory defaults. File content identity uses effective encoded bytes. These checks do not make shell languages or arbitrary tool implementations semantically equivalent.
+
+Input actions share identity by the UTF-8 bytes actually sent, including normalized trailing newlines. Diagnostic parsing without a command may repeat through the stock handler. Command-based diagnostics reserve the literal shell command and effective working directory; report format and prior output do not grant another execution. Task launches preserve raw platform shell-argument parsing, including POSIX escaped trailing whitespace. Governed shell requests retain their handler's whitespace trimming. Registry subclasses that replace default registration do not automatically receive stock observation classification; explicit trusted declarations remain available.
+
+Diagnostic command identity follows the existing handler directory rules. An omitted directory uses configured working_dir or the current process directory. Relative directories are interpreted from the process directory. Admission does not rewrite execution arguments or widen policy. Lexically different paths through redirected filesystem entries are outside the documented identity guarantee.

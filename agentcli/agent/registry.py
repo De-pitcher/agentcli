@@ -112,6 +112,11 @@ class ToolRegistry:
         self._factories: dict[str, _ToolFactory] = {}
         self.specs: dict[str, ToolSpec] = {}
         self._register_defaults()
+        self._builtin_factories = (
+            dict(self._factories)
+            if type(self)._register_defaults is ToolRegistry._register_defaults
+            else {}
+        )
 
     # ------------------------------------------------------------------
     # Public API
@@ -302,6 +307,21 @@ class ToolRegistry:
                 task = replace(task, payload=payload)
                 validate(payload, self.specs[agent_type].schema)
                 await self.context.policy.aauthorize(agent_type, payload)
+                from .attempts import active_attempts
+
+                attempts = active_attempts.get()
+                if attempts is not None:
+                    attempts.admit(
+                        self.specs[agent_type],
+                        payload,
+                        self.context.policy.root,
+                        trusted_builtin=self._builtin_factories.get(agent_type) is factory,
+                        diagnostics_cwd=(self._tool_configs.get(agent_type) or {}).get(
+                            "working_dir"
+                        )
+                        if agent_type == "diagnostics_check"
+                        else None,
+                    )
                 agent = factory()
                 dispatched = True
                 result: SubAgentResult = await agent.run(task)
