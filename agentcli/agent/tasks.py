@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import shlex
 import time
@@ -14,6 +15,8 @@ from typing import Any
 
 from ..policy import RunPolicy
 from ..processes import ProcessTree, drain, spawn_options, terminate
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -61,12 +64,42 @@ class BackgroundTask:
         }
 
 
+@dataclass
+class _Finalization:
+    record: BackgroundTask
+    process: asyncio.subprocess.Process | None = None
+    tree: ProcessTree | None = None
+    cleanup: asyncio.Task[None] | None = None
+    tree_close_started: bool = False
+    tree_close_failed: bool = False
+    failed: bool = False
+
+
 class TaskManager:
     def __init__(self, root_dir: str | Path | None = None, policy: RunPolicy | None = None) -> None:
         self.policy = policy or RunPolicy(root=Path(root_dir or Path.cwd()))
         self.root_dir = self.policy.root
         self._tasks: dict[str, BackgroundTask] = {}
         self._closed = False
+        self._finalizers: dict[int, _Finalization] = {}
+
+    def _can_evict(self, task: BackgroundTask) -> bool:
+        if task.status == "running":
+            return False
+        state = self._finalizers.get(id(task))
+        if state is None:
+            return True
+        if state.failed or state.tree_close_failed:
+            return False
+        if task.process is not None and task.process.returncode is None:
+            return False
+        if task._reader_task is not None and not task._reader_task.done():
+            return False
+        return state.cleanup is None or (
+            state.cleanup.done()
+            and not state.cleanup.cancelled()
+            and state.cleanup.exception() is None
+        )
 
     async def start_task(self, command: str, cwd: str | Path | None = None) -> BackgroundTask:
         work_dir = self.policy.command(command, cwd)
@@ -75,16 +108,19 @@ class TaskManager:
         if sum(t.status == "running" for t in self._tasks.values()) >= self.policy.max_tasks:
             raise ValueError("Active task limit reached")
         while len(self._tasks) >= self.policy.max_retained_tasks:
-            completed = next((k for k, t in self._tasks.items() if t.status != "running"), None)
+            completed = next((k for k, t in self._tasks.items() if self._can_evict(t)), None)
             if completed is None:
                 raise ValueError("Task retention limit reached")
-            del self._tasks[completed]
+            removed = self._tasks.pop(completed)
+            self._finalizers.pop(id(removed), None)
         from ..runtime import active_run_id
 
         task = BackgroundTask(
             "task_" + uuid.uuid4().hex, command, str(work_dir), owner_run_id=active_run_id.get()
         )
         self._tasks[task.id] = task
+        if os.environ.get("AGENTCLI_INVOCATION_LIFECYCLE") == "1":
+            self._finalizers[id(task)] = _Finalization(task)
         try:
             parts = shlex.split(command, posix=os.name != "nt")
             if os.name == "nt":
@@ -97,23 +133,73 @@ class TaskManager:
                 stdin=asyncio.subprocess.PIPE,
                 **spawn_options(self.policy),
             )
+            state = self._finalizers.get(id(task))
+            if state is not None:
+                state.process = task.process
             task.tree = ProcessTree(task.process.pid)
+            if state is not None:
+                state.tree = task.tree
             task._reader_task = asyncio.create_task(self._read_stream(task))
         except asyncio.CancelledError:
             if task.process:
-                await terminate(task.process, task.tree)
+                await self._stop_process(task)
             task.status = "killed"
             task.end_time = time.time()
             task.returncode = task.process.returncode if task.process else None
             raise
         except Exception as exc:  # noqa: BLE001 — public boundary returns explicit failure
             if task.process:
-                await terminate(task.process, task.tree)
+                await self._stop_process(task)
             task.status = "failed"
             task.end_time = time.time()
             task.returncode = -1
             task.buffer.extend(str(exc).encode("utf-8")[: self.policy.max_output_bytes])
         return task
+
+    async def _stop_process(self, task: BackgroundTask) -> None:
+        if id(task) in self._finalizers:
+            await self._finalize_process(task)
+        elif task.process is not None:
+            await terminate(task.process, task.tree)
+
+    async def _finalize_process(self, task: BackgroundTask) -> None:
+        state = self._finalizers.get(id(task))
+        if state is None or state.record is not task or state.process is None:
+            return
+        if state.cleanup is None:
+            # Publish the one cleanup owner before any await. Waiter cancellation
+            # must not interrupt process/tree shutdown shared with the monitor.
+            state.cleanup = asyncio.create_task(self._close_process(state))
+        cleanup = state.cleanup
+        try:
+            await asyncio.shield(cleanup)
+            state.failed = False
+        except Exception:
+            state.failed = True
+            if state.cleanup is cleanup:
+                state.cleanup = None
+            raise
+
+    async def _close_process(self, state: _Finalization) -> None:
+        proc = state.process
+        if proc is None:
+            return
+        async with asyncio.timeout(10):
+            if not state.tree_close_started:
+                state.tree_close_started = True
+                if state.tree is not None:
+                    try:
+                        state.tree._close_checked()
+                    except OSError:
+                        state.tree_close_failed = True
+                        logger.debug("Process tree ownership unconfirmed")
+            await terminate(proc, None)
+            if proc.stdin:
+                proc.stdin.close()
+                try:
+                    await asyncio.wait_for(proc.stdin.wait_closed(), 5)
+                except (OSError, BrokenPipeError):
+                    pass
 
     async def _read_stream(self, task: BackgroundTask) -> None:
         proc = task.process
@@ -123,7 +209,9 @@ class TaskManager:
         try:
             async with asyncio.timeout(self.policy.timeout_seconds):
                 await proc.wait()
-                if task.tree:
+                if id(task) in self._finalizers:
+                    await self._finalize_process(task)
+                elif task.tree:
                     task.tree.close()
                 task.truncated = await reader
         except TimeoutError:
@@ -132,8 +220,14 @@ class TaskManager:
             task.status = "killed"
             raise
         finally:
-            await terminate(proc, task.tree)
-            if proc.stdin:
+            if id(task) in self._finalizers:
+                try:
+                    await self._stop_process(task)
+                except Exception:  # noqa: BLE001 - retain record for later recovery
+                    logger.debug("Process finalization incomplete")
+            else:
+                await self._stop_process(task)
+            if id(task) not in self._finalizers and proc.stdin:
                 proc.stdin.close()
                 try:
                     await proc.stdin.wait_closed()
@@ -142,7 +236,7 @@ class TaskManager:
             if not reader.done():
                 reader.cancel()
             await asyncio.gather(reader, return_exceptions=True)
-            task.end_time = time.time()
+            task.end_time = time.time() if proc.returncode is not None else None
             task.returncode = proc.returncode
             if task.status == "running":
                 task.status = "completed" if proc.returncode == 0 else "failed"
@@ -207,8 +301,15 @@ class TaskManager:
                     task._reader_task.cancel()
                 await asyncio.gather(task._reader_task, return_exceptions=True)
             if task.process is not None:
-                await terminate(task.process, task.tree)
-                if task.process.stdin:
+                if id(task) in self._finalizers:
+                    try:
+                        await self._stop_process(task)
+                    except Exception:  # noqa: BLE001 - continue other owned records
+                        logger.debug("Process finalization incomplete")
+                        continue
+                else:
+                    await self._stop_process(task)
+                if id(task) not in self._finalizers and task.process.stdin:
                     task.process.stdin.close()
                     try:
                         await task.process.stdin.wait_closed()
