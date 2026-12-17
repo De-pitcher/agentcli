@@ -7,7 +7,6 @@ import json
 import logging
 import os
 import re
-import shutil
 import stat
 import subprocess
 import tempfile
@@ -138,22 +137,43 @@ class WorktreeManager:
         clean_name = branch_name.strip()
         if not clean_name:
             raise ValueError("Branch name cannot be empty.")
+        if clean_name.startswith("-"):
+            raise ValueError(f"Branch name cannot start with '-': {branch_name!r}")
 
-        wt_id = custom_id or f"wt_{int(time.time())}_{self._sanitize_branch_name(clean_name)}"
         folder_name = self._sanitize_branch_name(clean_name)
-        wt_path = (self.worktree_base_dir / folder_name).resolve()
-        base = base_ref or self.get_current_branch()
+        if folder_name in {"", ".", ".."}:
+            raise ValueError(f"Invalid worktree branch folder name: {branch_name!r}")
 
-        # Check if worktree directory already exists
-        if wt_path.exists():
-            # If valid worktree already at path, return metadata
+        wt_id = custom_id or f"wt_{int(time.time())}_{folder_name}"
+        wt_base = self._unredirected_path(self.worktree_base_dir.absolute())
+        wt_path = wt_base / folder_name
+        if wt_path.parent != wt_base or wt_path == self.repo_root:
+            raise ValueError(f"Worktree path escapes base directory: {wt_path}")
+        base = (base_ref or self.get_current_branch()).strip()
+        if base.startswith("-"):
+            raise ValueError(f"Base ref cannot start with '-': {base!r}")
+
+        # Retention-first check on target path (never destructively rmtree)
+        try:
+            info = wt_path.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+            if (
+                stat.S_ISLNK(info.st_mode)
+                or (getattr(info, "st_file_attributes", 0) & reparse_flag)
+                or not stat.S_ISDIR(info.st_mode)
+            ):
+                raise RuntimeError(f"Worktree target path already exists and is retained: {wt_path}")
             existing = self.get_worktree(clean_name)
-            if existing and Path(existing.path).exists():
+            if (
+                existing is not None
+                and Path(existing.path).resolve() == wt_path
+                and existing.branch == clean_name
+            ):
                 return existing
-            try:
-                shutil.rmtree(wt_path, ignore_errors=True)
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("Failed removing stale worktree dir %s: %s", wt_path, exc)
+            raise RuntimeError(f"Worktree target path already exists and is retained: {wt_path}")
 
         # Check if branch exists
         branch_check = self._run_git(["rev-parse", "--verify", clean_name])
@@ -161,9 +181,9 @@ class WorktreeManager:
 
         # Execute git worktree add
         if branch_exists:
-            cmd = ["worktree", "add", str(wt_path), clean_name]
+            cmd = ["worktree", "add", "--", str(wt_path), clean_name]
         else:
-            cmd = ["worktree", "add", "-b", clean_name, str(wt_path), base]
+            cmd = ["worktree", "add", "-b", clean_name, "--", str(wt_path), base]
 
         res = self._run_git(cmd)
         if res.returncode != 0:

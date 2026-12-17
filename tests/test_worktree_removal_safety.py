@@ -144,7 +144,7 @@ def removal_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> RemovalF
     ]
     fixture.write_catalog({metadata.branch: metadata.to_dict()})
     monkeypatch.setattr(manager, "_run_git", fixture.run_git)
-    monkeypatch.setattr("agentcli.worktree.manager.shutil.rmtree", delete)
+    monkeypatch.setattr("shutil.rmtree", delete)
     return fixture
 
 
