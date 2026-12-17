@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any
+from collections.abc import Awaitable, Callable
+from typing import Any, TypeVar
+
+T = TypeVar("T")
 
 logger = logging.getLogger(__name__)
 
@@ -15,6 +18,8 @@ class InvocationLifecycle:
     def __init__(self, owner_id: str) -> None:
         self.owner_id = owner_id
         self.tasks: list[asyncio.Task[Any]] = []
+        self._cancelled = False
+        self._stage_timeout: asyncio.Timeout | None = None
 
     def register(self, task: asyncio.Task[Any]) -> None:
         self.tasks.append(task)
@@ -23,15 +28,58 @@ class InvocationLifecycle:
         if task in self.tasks:
             self.tasks.remove(task)
 
+    def check_cancelled(self) -> None:
+        if self._cancelled:
+            raise asyncio.CancelledError
+
+    async def await_value(self, value: Awaitable[T]) -> T:
+        """Borrow existing futures while retaining inline coroutine context."""
+        if asyncio.isfuture(value):
+            return await asyncio.shield(value)
+        return await value
+
+    def check_completion(self, before: int) -> None:
+        consumer = asyncio.current_task()
+        if consumer is not None and consumer.cancelling() > before:
+            self.cancel()
+        self.check_cancelled()
+
+    async def run_stage(self, factory: Callable[[], Awaitable[T]]) -> T:
+        self.check_cancelled()
+        consumer = asyncio.current_task()
+        before = consumer.cancelling() if consumer is not None else 0
+        try:
+            try:
+                async with asyncio.timeout(None) as scope:
+                    self._stage_timeout = scope
+                    try:
+                        result = await factory()
+                    finally:
+                        self._stage_timeout = None
+            except Exception:
+                self.check_completion(before)
+                raise
+            self.check_completion(before)
+            return result
+        finally:
+            self._stage_timeout = None
+
     def cancel(self) -> None:
+        if self._cancelled:
+            return
+        self._cancelled = True
+        scope = self._stage_timeout
+        if scope is not None and not scope.expired():
+            scope.reschedule(asyncio.get_running_loop().time())
         for task in list(self.tasks):
-            if not task.done():
+            if not task.done() and not task.cancelling():
                 task.cancel()
 
     async def drain(self) -> None:
         for task in list(self.tasks):
             if not task.done():
-                task.cancel()
+                if not task.cancelling():
+                    task.cancel()
                 try:
                     await task
                 except asyncio.CancelledError:

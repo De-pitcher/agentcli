@@ -28,7 +28,8 @@ import time
 import uuid
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
-from typing import Any
+from functools import partial
+from typing import Any, cast
 
 from ..openrouter_client import OpenRouterError, RateLimitedError
 from ..routing.router import Router
@@ -169,7 +170,15 @@ class AgentLoop:
             if os.environ.get("AGENTCLI_INVOCATION_LIFECYCLE") == "1":
                 self._invocation_lifecycle = InvocationLifecycle(uuid.uuid4().hex)
             async with aclosing(self._run_impl()) as events:
-                async for event in events:
+                while True:
+                    if self._invocation_lifecycle is not None:
+                        self._invocation_lifecycle.check_cancelled()
+                    try:
+                        event = await anext(events)
+                    except StopAsyncIteration:
+                        break
+                    if self._invocation_lifecycle is not None:
+                        self._invocation_lifecycle.check_cancelled()
                     yield event
         finally:
             self._invocation_lifecycle = None
@@ -199,7 +208,12 @@ class AgentLoop:
                 # ── PLAN ────────────────────────────────────────────────
                 if needs_plan:
                     try:
-                        current_plan = await self._plan(current_plan if is_replan else None)
+                        if self._invocation_lifecycle is not None:
+                            current_plan = await self._invocation_lifecycle.run_stage(
+                                partial(self._plan, current_plan if is_replan else None)
+                            )
+                        else:
+                            current_plan = await self._plan(current_plan if is_replan else None)
                     except Exception as exc:  # noqa: BLE001
                         yield LoopErrorEvent(
                             iteration=iteration,
@@ -377,11 +391,34 @@ class AgentLoop:
                 outcome = None
                 if hasattr(self.reflector, "areflect"):
                     try:
-                        res = self.reflector.areflect(self.goal, current_plan, step_results)
-                        if inspect.isawaitable(res):
-                            outcome = await res
-                        elif isinstance(res, ReflectOutcome):
-                            outcome = res
+                        if self._invocation_lifecycle is not None:
+                            reflect_async = self.reflector.areflect
+
+                            async def reflect_owned(
+                                plan: list[dict[str, Any]] = current_plan,
+                                results: list[SubAgentResult] = step_results,
+                                callback: Any = reflect_async,
+                                lifecycle: InvocationLifecycle = self._invocation_lifecycle,
+                            ) -> ReflectOutcome | None:
+                                value = callback(
+                                    self.goal,
+                                    plan,
+                                    results,
+                                )
+                                if inspect.isawaitable(value):
+                                    return cast(
+                                        ReflectOutcome,
+                                        await lifecycle.await_value(value),
+                                    )
+                                return value if isinstance(value, ReflectOutcome) else None
+
+                            outcome = await self._invocation_lifecycle.run_stage(reflect_owned)
+                        else:
+                            res = self.reflector.areflect(self.goal, current_plan, step_results)
+                            if inspect.isawaitable(res):
+                                outcome = await res
+                            elif isinstance(res, ReflectOutcome):
+                                outcome = res
                     except Exception as exc:  # noqa: BLE001
                         logger.debug("Async reflector error, falling back to sync: %s", exc)
                         outcome = None
@@ -542,7 +579,11 @@ class AgentLoop:
             agent_type=SubAgentType.PLANNER,
             payload=payload,
         )
-        result = await self.planner.run(task)
+        planned = self.planner.run(task)
+        if self._invocation_lifecycle is not None:
+            result = await self._invocation_lifecycle.await_value(planned)
+        else:
+            result = await planned
         if not result.success:
             raise RuntimeError(result.error or "Planner returned failure with no error message.")
         output: dict[str, Any] = result.output or {}
@@ -622,6 +663,8 @@ class AgentLoop:
                     active_run_id.reset(owner_token)
                     active_capture.reset(capture_token)
 
+            if self._invocation_lifecycle is not None:
+                self._invocation_lifecycle.check_cancelled()
             coro = dispatch()
             task: asyncio.Task[SubAgentResult] = asyncio.ensure_future(coro)
             lifecycle = self._invocation_lifecycle
@@ -629,8 +672,17 @@ class AgentLoop:
                 lifecycle.register(task)
             else:
                 self._running_tasks.append(task)
+            consumer = asyncio.current_task()
+            before = consumer.cancelling() if consumer is not None else 0
             try:
-                result = await task
+                try:
+                    result = await task
+                except Exception:
+                    if lifecycle is not None:
+                        lifecycle.check_completion(before)
+                    raise
+                if lifecycle is not None:
+                    lifecycle.check_completion(before)
             finally:
                 if lifecycle is not None:
                     lifecycle.unregister(task)

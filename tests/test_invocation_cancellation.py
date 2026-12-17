@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 import pytest
 
 from agentcli.agent._invocation import InvocationLifecycle
-from agentcli.agent.events import FinishEvent, LoopEvent, PlanEvent, StepStartEvent
+from agentcli.agent.events import FinishEvent, LoopEvent, PlanEvent, ReflectEvent, StepStartEvent
 from agentcli.agent.loop import AgentLoop
-from agentcli.agent.reflector import DefaultReflector
+from agentcli.agent.reflector import DefaultReflector, ReflectDecision, ReflectOutcome
 from agentcli.runtime import active_run_id
 from agentcli.subagents.base import SubAgentResult, SubAgentTask, SubAgentType
 
@@ -246,3 +247,492 @@ async def test_legacy_drain_does_not_log_exception_payload(
     assert not loop._running_tasks
     assert "synthetic-private-marker-legacy-95" not in caplog.text
     assert "Unexpected error cancelling loop task" in caplog.text
+
+
+class StagePlanner(LocalPlanner):
+    def __init__(self, block_call: int) -> None:
+        self.calls = 0
+        self.block_call = block_call
+        self.entered = asyncio.Event()
+        self.cleaned = asyncio.Event()
+
+    async def run(self, task: SubAgentTask) -> SubAgentResult:
+        self.calls += 1
+        if self.calls == self.block_call:
+            self.entered.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                self.cleaned.set()
+        return await super().run(task)
+
+
+class StageReflector(DefaultReflector):
+    def __init__(self, replan: bool) -> None:
+        self.replan = replan
+        self.entered = asyncio.Event()
+        self.cleaned = asyncio.Event()
+
+    async def areflect(
+        self, goal: str, plan: list[dict[str, Any]], results: list[SubAgentResult]
+    ) -> ReflectOutcome:
+        if self.replan:
+            return ReflectOutcome(ReflectDecision.REPLAN, "replan")
+        self.entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            self.cleaned.set()
+        return ReflectOutcome(ReflectDecision.FINISH, "done")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["plan", "replan", "reflect"])
+async def test_enabled_cancel_owns_async_stages(
+    monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    monkeypatch.setenv("AGENTCLI_INVOCATION_LIFECYCLE", "1")
+    planner = StagePlanner(2 if stage == "replan" else (1 if stage == "plan" else 0))
+    reflector = StageReflector(stage == "replan")
+    executor = BlockingExecutor()
+    executor.release.set()
+    loop = AgentLoop("read", registry=executor, planner=planner, reflector=reflector)
+    events: list[LoopEvent] = []
+    consumer = asyncio.create_task(collect(loop, events))
+    boundary = reflector if stage == "reflect" else planner
+    try:
+        await asyncio.wait_for(boundary.entered.wait(), 2)
+        loop.cancel()
+        loop.cancel()
+        done, _ = await asyncio.wait({consumer}, timeout=0.5)
+        assert done == {consumer}
+        with pytest.raises(asyncio.CancelledError):
+            await consumer
+        assert boundary.cleaned.is_set()
+        assert not any(isinstance(event, FinishEvent) for event in events)
+    finally:
+        await drain(consumer)
+    loop.reflector = DefaultReflector()
+    planner.block_call = 0
+    await asyncio.wait_for(collect(loop, []), 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("boundary", [StepStartEvent, ReflectEvent])
+async def test_enabled_cancel_at_yield(
+    monkeypatch: pytest.MonkeyPatch, boundary: type[LoopEvent]
+) -> None:
+    monkeypatch.setenv("AGENTCLI_INVOCATION_LIFECYCLE", "1")
+    executor = BlockingExecutor()
+    executor.release.set()
+    loop = AgentLoop(
+        "read", registry=executor, planner=LocalPlanner(), reflector=DefaultReflector()
+    )
+    stream = loop.run()
+    try:
+        async for event in stream:
+            if isinstance(event, boundary):
+                break
+        calls = executor.calls
+        loop.cancel()
+        # Explicit cancellation must not cancel this consumer's unrelated await.
+        await asyncio.sleep(0)
+        with pytest.raises(asyncio.CancelledError):
+            await anext(stream)
+        assert executor.calls == calls
+    finally:
+        await stream.aclose()
+
+
+@pytest.mark.asyncio
+async def test_enabled_repeated_cancel_preserves_executor_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AGENTCLI_INVOCATION_LIFECYCLE", "1")
+    cleaning = asyncio.Event()
+    release = asyncio.Event()
+
+    class CleanupExecutor(BlockingExecutor):
+        async def execute(self, agent_type: str, payload: dict[str, Any]) -> SubAgentResult:
+            try:
+                return await super().execute(agent_type, payload)
+            finally:
+                cleaning.set()
+                await release.wait()
+
+    executor = CleanupExecutor()
+    loop = AgentLoop(
+        "read", registry=executor, planner=LocalPlanner(), reflector=DefaultReflector()
+    )
+    consumer = asyncio.create_task(collect(loop, []))
+    try:
+        await asyncio.wait_for(executor.entered.wait(), 2)
+        loop.cancel()
+        await asyncio.wait_for(cleaning.wait(), 2)
+        loop.cancel()
+        done_before_release, _ = await asyncio.wait({consumer}, timeout=0.05)
+        assert not done_before_release
+        release.set()
+        done, _ = await asyncio.wait({consumer}, timeout=0.5)
+        assert done == {consumer}
+        with pytest.raises(asyncio.CancelledError):
+            await consumer
+    finally:
+        release.set()
+        await drain(consumer)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [False, True])
+@pytest.mark.parametrize("external", [False, True])
+async def test_cancelled_stage_cannot_suppress_cancellation(
+    monkeypatch: pytest.MonkeyPatch, error: bool, external: bool
+) -> None:
+    monkeypatch.setenv("AGENTCLI_INVOCATION_LIFECYCLE", "1")
+    entered = asyncio.Event()
+
+    class SuppressingPlanner(LocalPlanner):
+        async def run(self, task: SubAgentTask) -> SubAgentResult:
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                if error:
+                    raise RuntimeError("cleanup failed") from None
+                return await super().run(task)
+
+    executor = BlockingExecutor()
+    executor.release.set()
+    loop = AgentLoop(
+        "read", registry=executor, planner=SuppressingPlanner(), reflector=DefaultReflector()
+    )
+    events: list[LoopEvent] = []
+    consumer = asyncio.create_task(collect(loop, events))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        if external:
+            consumer.cancel()
+        else:
+            loop.cancel()
+        done, _ = await asyncio.wait({consumer}, timeout=0.5)
+        assert done == {consumer}
+        with pytest.raises(asyncio.CancelledError):
+            await consumer
+        assert not events
+        assert executor.calls == 0
+    finally:
+        await drain(consumer)
+
+
+@pytest.mark.asyncio
+async def test_reflection_factory_not_called_before_owned_stage_starts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AGENTCLI_INVOCATION_LIFECYCLE", "1")
+    original = InvocationLifecycle.run_stage
+    calls = 0
+
+    async def cancel_second(
+        self: InvocationLifecycle, factory: Callable[[], Awaitable[Any]]
+    ) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            self.cancel()
+        return await original(self, factory)
+
+    class Reflector(DefaultReflector):
+        calls = 0
+
+        def areflect(
+            self, goal: str, plan: list[dict[str, Any]], results: list[SubAgentResult]
+        ) -> Awaitable[ReflectOutcome]:
+            self.calls += 1
+
+            async def reflect() -> ReflectOutcome:
+                return ReflectOutcome(ReflectDecision.FINISH, "done")
+
+            return reflect()
+
+    monkeypatch.setattr(InvocationLifecycle, "run_stage", cancel_second)
+    executor = BlockingExecutor()
+    executor.release.set()
+    reflector = Reflector()
+    loop = AgentLoop("read", registry=executor, planner=LocalPlanner(), reflector=reflector)
+    with pytest.raises(asyncio.CancelledError):
+        await collect(loop, [])
+    assert reflector.calls == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [False, True])
+async def test_cancelled_reflection_does_not_fallback(
+    monkeypatch: pytest.MonkeyPatch, error: bool
+) -> None:
+    monkeypatch.setenv("AGENTCLI_INVOCATION_LIFECYCLE", "1")
+    entered = asyncio.Event()
+
+    class SuppressingReflector(DefaultReflector):
+        sync_calls = 0
+
+        async def areflect(
+            self, goal: str, plan: list[dict[str, Any]], results: list[SubAgentResult]
+        ) -> ReflectOutcome:
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                if error:
+                    raise RuntimeError("reflect cleanup failed") from None
+                return ReflectOutcome(ReflectDecision.FINISH, "suppressed")
+
+        def reflect(
+            self, goal: str, plan: list[dict[str, Any]], results: list[SubAgentResult]
+        ) -> ReflectOutcome:
+            self.sync_calls += 1
+            return super().reflect(goal, plan, results)
+
+    executor = BlockingExecutor()
+    executor.release.set()
+    reflector = SuppressingReflector()
+    loop = AgentLoop("read", registry=executor, planner=LocalPlanner(), reflector=reflector)
+    events: list[LoopEvent] = []
+    consumer = asyncio.create_task(collect(loop, events))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        loop.cancel()
+        done, _ = await asyncio.wait({consumer}, timeout=0.5)
+        assert done == {consumer}
+        with pytest.raises(asyncio.CancelledError):
+            await consumer
+        assert reflector.sync_calls == 0
+        assert not any(isinstance(event, (ReflectEvent, FinishEvent)) for event in events)
+    finally:
+        await drain(consumer)
+
+
+@pytest.mark.asyncio
+async def test_inline_stages_preserve_context_tokens_and_writes() -> None:
+    from contextvars import ContextVar
+
+    marker: ContextVar[str] = ContextVar("stage-marker", default="unset")
+    token = marker.set("caller")
+
+    class ContextPlanner(LocalPlanner):
+        async def run(self, task: SubAgentTask) -> SubAgentResult:
+            marker.reset(token)
+            marker.set("planned")
+            return await super().run(task)
+
+    class ContextReflector(DefaultReflector):
+        async def areflect(
+            self, goal: str, plan: list[dict[str, Any]], results: list[SubAgentResult]
+        ) -> ReflectOutcome:
+            assert marker.get() == "planned"
+            marker.set("reflected")
+            return ReflectOutcome(ReflectDecision.FINISH, "done")
+
+    executor = BlockingExecutor()
+    executor.release.set()
+    loop = AgentLoop(
+        "read", registry=executor, planner=ContextPlanner(), reflector=ContextReflector()
+    )
+    events: list[LoopEvent] = []
+    await collect(loop, events)
+    assert isinstance(events[-1], FinishEvent)
+    assert marker.get() == "reflected"
+
+
+@pytest.mark.asyncio
+async def test_enabled_stale_cancellation_count_is_not_new_cancel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AGENTCLI_INVOCATION_LIFECYCLE", "1")
+
+    async def consumer() -> None:
+        current = asyncio.current_task()
+        assert current is not None
+        current.cancel()
+        try:
+            await asyncio.sleep(0)
+        except asyncio.CancelledError:
+            pass
+        before = current.cancelling()
+        executor = BlockingExecutor()
+        executor.release.set()
+        loop = AgentLoop(
+            "read", registry=executor, planner=LocalPlanner(), reflector=DefaultReflector()
+        )
+        events: list[LoopEvent] = []
+        await collect(loop, events)
+        assert isinstance(events[-1], FinishEvent)
+        assert current.cancelling() == before
+
+    await asyncio.wait_for(asyncio.create_task(consumer()), 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [False, True])
+async def test_sync_stage_cancel_does_not_leak_into_consumer(
+    monkeypatch: pytest.MonkeyPatch, error: bool
+) -> None:
+    monkeypatch.setenv("AGENTCLI_INVOCATION_LIFECYCLE", "1")
+    executor = BlockingExecutor()
+    loop: AgentLoop
+
+    class CancellingPlanner(LocalPlanner):
+        async def run(self, task: SubAgentTask) -> SubAgentResult:
+            loop.cancel()
+            if error:
+                raise RuntimeError("cancelled synchronously")
+            return await super().run(task)
+
+    loop = AgentLoop(
+        "read", registry=executor, planner=CancellingPlanner(), reflector=DefaultReflector()
+    )
+    current = asyncio.current_task()
+    assert current is not None
+    before = current.cancelling()
+    with pytest.raises(asyncio.CancelledError):
+        await collect(loop, [])
+    await asyncio.sleep(0)
+    assert current.cancelling() == before
+    assert executor.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_simultaneous_owned_and_external_cancel_preserves_external_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AGENTCLI_INVOCATION_LIFECYCLE", "1")
+    planner = StagePlanner(1)
+    loop = AgentLoop(
+        "read", registry=BlockingExecutor(), planner=planner, reflector=DefaultReflector()
+    )
+    consumer = asyncio.create_task(collect(loop, []))
+    try:
+        await asyncio.wait_for(planner.entered.wait(), 2)
+        loop.cancel()
+        consumer.cancel()
+        done, _ = await asyncio.wait({consumer}, timeout=0.5)
+        assert done == {consumer}
+        with pytest.raises(asyncio.CancelledError):
+            await consumer
+        assert consumer.cancelling() == 1
+        assert planner.cleaned.is_set()
+    finally:
+        await drain(consumer)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [False, True])
+async def test_executor_cannot_suppress_external_cancellation(
+    monkeypatch: pytest.MonkeyPatch, error: bool
+) -> None:
+    monkeypatch.setenv("AGENTCLI_INVOCATION_LIFECYCLE", "1")
+    entered = asyncio.Event()
+
+    class SuppressingExecutor(BlockingExecutor):
+        async def execute(self, agent_type: str, payload: dict[str, Any]) -> SubAgentResult:
+            if entered.is_set():
+                return SubAgentResult("read", SubAgentType.FILE_OPS, True, {"content": "done"})
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                if error:
+                    raise RuntimeError("executor cleanup failed") from None
+                return SubAgentResult("read", SubAgentType.FILE_OPS, True, {"content": "done"})
+
+    loop = AgentLoop(
+        "read", registry=SuppressingExecutor(), planner=LocalPlanner(), reflector=DefaultReflector()
+    )
+    events: list[LoopEvent] = []
+    consumer = asyncio.create_task(collect(loop, events))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        consumer.cancel()
+        done, _ = await asyncio.wait({consumer}, timeout=0.5)
+        assert done == {consumer}
+        with pytest.raises(asyncio.CancelledError):
+            await consumer
+        assert [type(event) for event in events] == [PlanEvent, StepStartEvent]
+    finally:
+        await drain(consumer)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["planner", "reflector"])
+@pytest.mark.parametrize("as_future", [False, True])
+async def test_direct_borrowed_stage_task_survives_invocation_cancel(
+    monkeypatch: pytest.MonkeyPatch, stage: str, as_future: bool
+) -> None:
+    monkeypatch.setenv("AGENTCLI_INVOCATION_LIFECYCLE", "1")
+    release = asyncio.Event()
+    boundary = asyncio.Event()
+    expected: Any = (
+        SubAgentResult(
+            "plan",
+            SubAgentType.PLANNER,
+            True,
+            {"plan": [{"agent_type": "file_ops", "payload": {"action": "read"}}]},
+        )
+        if stage == "planner"
+        else ReflectOutcome(ReflectDecision.FINISH, "done")
+    )
+
+    async def shared_work() -> Any:
+        await release.wait()
+        return expected
+
+    producer = asyncio.create_task(shared_work())
+    shared: asyncio.Future[Any] = producer
+    if as_future:
+        shared = asyncio.get_running_loop().create_future()
+
+        def complete(done: asyncio.Task[Any]) -> None:
+            if not shared.done():
+                shared.set_result(done.result())
+
+        producer.add_done_callback(complete)
+
+    async def other_consumer() -> Any:
+        return await shared
+
+    other = asyncio.create_task(other_consumer())
+
+    class BorrowedPlanner:
+        def run(self, task: SubAgentTask) -> asyncio.Future[Any]:
+            boundary.set()
+            return shared
+
+    class BorrowedReflector(DefaultReflector):
+        def areflect(
+            self, goal: str, plan: list[dict[str, Any]], results: list[SubAgentResult]
+        ) -> asyncio.Future[Any]:
+            boundary.set()
+            return shared
+
+    executor = BlockingExecutor()
+    executor.release.set()
+    planner: Any = BorrowedPlanner() if stage == "planner" else LocalPlanner()
+    reflector = BorrowedReflector() if stage == "reflector" else DefaultReflector()
+    loop = AgentLoop("read", registry=executor, planner=planner, reflector=reflector)
+    consumer = asyncio.create_task(collect(loop, []))
+    try:
+        await asyncio.wait_for(boundary.wait(), 2)
+        loop.cancel()
+        done, _ = await asyncio.wait({consumer}, timeout=0.5)
+        assert done == {consumer}
+        with pytest.raises(asyncio.CancelledError):
+            await consumer
+        assert not shared.done()
+        release.set()
+        assert await asyncio.wait_for(other, 2) is expected
+    finally:
+        release.set()
+        await drain(consumer)
+        try:
+            await asyncio.wait_for(other, 2)
+        except asyncio.CancelledError:
+            pass
