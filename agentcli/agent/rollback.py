@@ -7,6 +7,9 @@ or critical drift occur, and recovery prompt synthesis for resilient self-healin
 from __future__ import annotations
 
 import logging
+import os
+import stat
+import tempfile
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -19,6 +22,14 @@ from .drift_detector import DriftReport
 logger = logging.getLogger(__name__)
 
 MAX_HEALING_SNAPSHOTS = 20
+
+
+def _is_reparse_or_symlink(info: os.stat_result) -> bool:
+    """Return True if *info* describes a symlink or Windows reparse point."""
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & reparse_flag
+    )
 
 
 @dataclass
@@ -91,6 +102,51 @@ class AutoHealingManager:
 
         return snapshot_id
 
+    def _resolve_contained_path(self, rel_path: str) -> tuple[str, Path]:
+        """Resolve and validate that *rel_path* is strictly contained under *root_dir*."""
+        if not isinstance(rel_path, str) or not rel_path.strip() or "\x00" in rel_path:
+            raise ValueError(f"Invalid rollback path: {rel_path!r}")
+
+        raw = Path(rel_path)
+        if not raw.is_absolute() and (raw.drive or raw.root):
+            raise ValueError(f"Drive-relative path not permitted: {rel_path}")
+
+        cur = self.root_dir
+        if raw.is_absolute():
+            lexical = Path(os.path.abspath(raw))
+            if lexical == self.root_dir or not lexical.is_relative_to(self.root_dir):
+                raise ValueError(f"Path escapes workspace root: {rel_path}")
+            for part in lexical.relative_to(self.root_dir).parts:
+                cur = cur / part
+                try:
+                    info = cur.lstat()
+                except FileNotFoundError:
+                    continue
+                if _is_reparse_or_symlink(info):
+                    raise ValueError(f"Symlink or reparse point not permitted: {rel_path}")
+        else:
+            for part in raw.parts:
+                if part in ("", "."):
+                    continue
+                if part == "..":
+                    if cur == self.root_dir:
+                        raise ValueError(f"Path escapes workspace root: {rel_path}")
+                    cur = cur.parent
+                    continue
+                cur = cur / part
+                try:
+                    info = cur.lstat()
+                except FileNotFoundError:
+                    continue
+                if _is_reparse_or_symlink(info):
+                    raise ValueError(f"Symlink or reparse point not permitted: {rel_path}")
+
+        resolved = cur.resolve(strict=False)
+        if resolved == self.root_dir or not resolved.is_relative_to(self.root_dir):
+            raise ValueError(f"Path escapes workspace root: {rel_path}")
+
+        return resolved.relative_to(self.root_dir).as_posix(), resolved
+
     def record_file_before_mutation(
         self, rel_path: str, snapshot_id: str | None = None
     ) -> None:
@@ -110,30 +166,66 @@ class AutoHealingManager:
         if target_snap is None:
             return
 
-        norm_path = Path(rel_path).as_posix()
+        try:
+            norm_path, full_path = self._resolve_contained_path(rel_path)
+        except (ValueError, OSError) as exc:
+            logger.warning("Refused unsafe snapshot path %r: %s", rel_path, exc)
+            return
+
         if norm_path in target_snap.files:
             return  # Already recorded in this snapshot
 
-        full_path = (self.root_dir / norm_path).resolve()
-        if not full_path.exists():
+        open_flags = (
+            os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        )
+        try:
+            fd = os.open(full_path, open_flags)
+        except FileNotFoundError:
             target_snap.files[norm_path] = FileSnapshot(rel_path=norm_path, exists=False)
+            return
+        except OSError as exc:
+            logger.warning("Refused non-regular or inaccessible snapshot path %r: %s", rel_path, exc)
             return
 
         try:
-            if full_path.stat().st_size > MAX_SNAPSHOT_FILE_BYTES:
-                target_snap.files[norm_path] = FileSnapshot(
-                    rel_path=norm_path, exists=True, is_binary=True
-                )
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                logger.warning("Refused non-regular path for snapshot: %r", rel_path)
                 return
-
-            text = full_path.read_text(encoding="utf-8", errors="replace")
-            target_snap.files[norm_path] = FileSnapshot(
-                rel_path=norm_path, exists=True, content=text
-            )
+            chunks: list[bytes] = []
+            remaining = MAX_SNAPSHOT_FILE_BYTES + 1
+            while remaining > 0:
+                chunk = os.read(fd, min(65536, remaining))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            raw_bytes = b"".join(chunks)
         except OSError:
             target_snap.files[norm_path] = FileSnapshot(
                 rel_path=norm_path, exists=True, is_binary=True
             )
+            return
+        finally:
+            os.close(fd)
+
+        if len(raw_bytes) > MAX_SNAPSHOT_FILE_BYTES:
+            target_snap.files[norm_path] = FileSnapshot(
+                rel_path=norm_path, exists=True, is_binary=True
+            )
+            return
+
+        try:
+            text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            target_snap.files[norm_path] = FileSnapshot(
+                rel_path=norm_path, exists=True, is_binary=True
+            )
+            return
+
+        target_snap.files[norm_path] = FileSnapshot(
+            rel_path=norm_path, exists=True, content=text
+        )
 
     def record_failure(
         self, error: str, step_info: dict[str, Any] | None = None
@@ -188,7 +280,11 @@ class AutoHealingManager:
         errors: list[str] = []
 
         for rel_path, snap in target_snap.files.items():
-            full_path = (self.root_dir / rel_path).resolve()
+            try:
+                _, full_path = self._resolve_contained_path(rel_path)
+            except (ValueError, OSError) as exc:
+                errors.append(f"Refused unsafe rollback path {rel_path}: {exc}")
+                continue
             try:
                 if not snap.exists:
                     if full_path.exists():
@@ -197,8 +293,31 @@ class AutoHealingManager:
                 else:
                     full_path.parent.mkdir(parents=True, exist_ok=True)
                     if snap.content is not None:
-                        full_path.write_text(snap.content, encoding="utf-8")
-                        reverted.append(f"restored {rel_path}")
+                        tmp_name: str | None = None
+                        try:
+                            with tempfile.NamedTemporaryFile(
+                                mode="w",
+                                encoding="utf-8",
+                                newline="",
+                                dir=full_path.parent,
+                                delete=False,
+                            ) as tmp_file:
+                                tmp_name = tmp_file.name
+                                tmp_file.write(snap.content)
+                            _, verified_path = self._resolve_contained_path(rel_path)
+                            os.replace(tmp_name, verified_path)
+                            tmp_name = None
+                            reverted.append(f"restored {rel_path}")
+                        except (ValueError, OSError) as exc:
+                            if tmp_name is not None:
+                                try:
+                                    os.unlink(tmp_name)
+                                except OSError:
+                                    pass
+                            if isinstance(exc, ValueError):
+                                errors.append(f"Refused unsafe rollback path {rel_path}: {exc}")
+                            else:
+                                errors.append(f"Failed to restore {rel_path}: {exc}")
             except OSError as exc:
                 errors.append(f"Failed to restore {rel_path}: {exc}")
 
