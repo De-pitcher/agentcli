@@ -1485,103 +1485,113 @@ async def run_goal(args: argparse.Namespace, config: Config) -> int:
 
     # 3. Auto-ground workspace git status if in a git repo
     session = AgentSession(config=config)
+    registry: Any = None
     try:
-        await session.initialize_mcp()
-        git_summary = await session.auto_ground_workspace()
-        if git_summary:
-            initial_context_parts.append(f"Workspace Context: {git_summary}")
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("Workspace grounding or MCP init skipped: %s", exc)
+        try:
+            await session.initialize_mcp()
+            git_summary = await session.auto_ground_workspace()
+            if git_summary:
+                initial_context_parts.append(f"Workspace Context: {git_summary}")
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Workspace grounding or MCP init skipped: %s", exc)
 
-    initial_context = "\n\n".join(initial_context_parts) if initial_context_parts else None
+        initial_context = "\n\n".join(initial_context_parts) if initial_context_parts else None
 
-    # 4. Build registry & load plugins
-    from .agent.loop import AgentLoop, LoopIterationLimitError
-    from .agent.registry import ToolRegistry
-    from .routing.router import Router
+        # 4. Build registry & load plugins
+        from .agent.loop import AgentLoop, LoopIterationLimitError
+        from .agent.registry import ToolRegistry
+        from .routing.router import Router
 
-    registry = ToolRegistry(config=config)
-    session.mcp_manager.register_tools(registry)
-    for p in config.app.plugins:
-        registry.load_plugin_file(p)
+        registry = ToolRegistry(config=config)
+        session.mcp_manager.register_tools(registry)
+        for p in config.app.plugins:
+            registry.load_plugin_file(p)
 
-    router: Router | None = None
-    if config.routing.enabled and not forced_model:
-        from .routing.registry import ModelRegistry
+        router: Router | None = None
+        if config.routing.enabled and not forced_model:
+            from .routing.registry import ModelRegistry
 
-        model_registry = ModelRegistry(config.routing)
-        router = Router(
-            model_registry,
-            config.routing.max_fallbacks,
-            budget_tier=config.routing.budget_tier,
+            model_registry = ModelRegistry(config.routing)
+            router = Router(
+                model_registry,
+                config.routing.max_fallbacks,
+                budget_tier=config.routing.budget_tier,
+            )
+
+        raw_max_iter = getattr(args, "max_iterations", None) or getattr(
+            config.agent_loop, "max_iterations", 5
+        )
+        max_iterations: int = int(raw_max_iter) if raw_max_iter is not None else 5
+        max_cost_usd = getattr(args, "max_cost", None) or getattr(
+            config.routing, "max_cost_usd", None
         )
 
-    raw_max_iter = getattr(args, "max_iterations", None) or getattr(
-        config.agent_loop, "max_iterations", 5
-    )
-    max_iterations: int = int(raw_max_iter) if raw_max_iter is not None else 5
-    max_cost_usd = getattr(args, "max_cost", None) or getattr(config.routing, "max_cost_usd", None)
-
-    if renderer.is_rich_enabled:
-        renderer.console.print(f"[bold cyan]🎯 Goal:[/bold cyan] [bold]{goal}[/bold]")
-        if forced_model:
-            renderer.console.print(
-                f"[dim]Model: {forced_model} | Max Iterations: {max_iterations}[/dim]\n"
-            )
-        else:
-            budget_label = config.routing.budget_tier.upper()
-            renderer.console.print(
-                f"[dim]Autonomous Router ({budget_label} budget) | Max Iterations: {max_iterations}[/dim]\n"
-            )
-    else:
-        print(f"Goal: {goal}")
-        print(f"Max iterations: {max_iterations}\n")
-
-    loop = AgentLoop(
-        goal=goal,
-        registry=registry,
-        router=router,
-        max_iterations=max_iterations,
-        plan_model=forced_model,
-        reflect_model=forced_model,
-        config=config,
-        initial_context=initial_context,
-        max_cost_usd=max_cost_usd,
-    )
-
-    try:
-        async with closing_loop_stream(loop.run()) as events:
-            async for event in events:
-                renderer.render_loop_event(event, verbose=True)
-                if isinstance(event, FinishEvent):
-                    return ExitCode.SUCCESS
-                if isinstance(event, LoopErrorEvent):
-                    logger.error("Loop failed: %s", event.error)
-                    return ExitCode.GENERAL_ERROR
-    except LoopIterationLimitError as exc:
         if renderer.is_rich_enabled:
-            renderer.console.print(f"[bold red]❌ Limit Reached:[/bold red] {exc}")
+            renderer.console.print(f"[bold cyan]🎯 Goal:[/bold cyan] [bold]{goal}[/bold]")
+            if forced_model:
+                renderer.console.print(
+                    f"[dim]Model: {forced_model} | Max Iterations: {max_iterations}[/dim]\n"
+                )
+            else:
+                budget_label = config.routing.budget_tier.upper()
+                renderer.console.print(
+                    f"[dim]Autonomous Router ({budget_label} budget) | Max Iterations: {max_iterations}[/dim]\n"
+                )
         else:
-            print(f"[limit-reached] {exc}")
-        return ExitCode.GENERAL_ERROR
-    except RateLimitedError as exc:
-        logger.error("Rate limit encountered: %s", exc)
-        return ExitCode.GENERAL_ERROR
-    except OpenRouterError as exc:
-        logger.error("Model API error: %s", exc)
-        return ExitCode.GENERAL_ERROR
-    except KeyboardInterrupt:
-        if renderer.is_rich_enabled:
-            renderer.console.print("\n[yellow]⚠️ Interrupted by user[/yellow]")
-        else:
-            print("\n[interrupted]")
-        return ExitCode.USER_INTERRUPT
-    except Exception as exc:  # noqa: BLE001
-        logger.error("Execution failed: %s", exc)
-        return ExitCode.GENERAL_ERROR
+            print(f"Goal: {goal}")
+            print(f"Max iterations: {max_iterations}\n")
 
-    logger.error(UNVERIFIED_COMPLETION)
-    return ExitCode.GENERAL_ERROR
+        loop = AgentLoop(
+            goal=goal,
+            registry=registry,
+            router=router,
+            max_iterations=max_iterations,
+            plan_model=forced_model,
+            reflect_model=forced_model,
+            config=config,
+            initial_context=initial_context,
+            max_cost_usd=max_cost_usd,
+        )
+
+        try:
+            async with closing_loop_stream(loop.run()) as events:
+                async for event in events:
+                    renderer.render_loop_event(event, verbose=True)
+                    if isinstance(event, FinishEvent):
+                        return ExitCode.SUCCESS
+                    if isinstance(event, LoopErrorEvent):
+                        logger.error("Loop failed: %s", event.error)
+                        return ExitCode.GENERAL_ERROR
+        except LoopIterationLimitError as exc:
+            if renderer.is_rich_enabled:
+                renderer.console.print(f"[bold red]❌ Limit Reached:[/bold red] {exc}")
+            else:
+                print(f"[limit-reached] {exc}")
+            return ExitCode.GENERAL_ERROR
+        except RateLimitedError as exc:
+            logger.error("Rate limit encountered: %s", exc)
+            return ExitCode.GENERAL_ERROR
+        except OpenRouterError as exc:
+            logger.error("Model API error: %s", exc)
+            return ExitCode.GENERAL_ERROR
+        except KeyboardInterrupt:
+            if renderer.is_rich_enabled:
+                renderer.console.print("\n[yellow]⚠️ Interrupted by user[/yellow]")
+            else:
+                print("\n[interrupted]")
+            return ExitCode.USER_INTERRUPT
+        except Exception as exc:  # noqa: BLE001
+            logger.error("Execution failed: %s", exc)
+            return ExitCode.GENERAL_ERROR
+
+        logger.error(UNVERIFIED_COMPLETION)
+        return ExitCode.GENERAL_ERROR
+    finally:
+        try:
+            if registry is not None:
+                await registry.aclose()
+        finally:
+            await session.aclose()
 
 
 def _render_loop_event(event: object, *, verbose: bool) -> None:

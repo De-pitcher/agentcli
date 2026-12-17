@@ -112,6 +112,11 @@ class TUIApplication:
                 and self._current_task is not None
                 and not self._current_task.done()
             ):
+                active_loop = getattr(self, "_active_loop", None) or getattr(
+                    self.session, "_active_loop", None
+                )
+                if active_loop is not None:
+                    active_loop.cancel()
                 self._current_task.cancel()
                 self.state.status_line = (
                     "Cancelling current execution... Press [Ctrl+C] again to exit"

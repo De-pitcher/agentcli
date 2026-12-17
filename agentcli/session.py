@@ -140,6 +140,7 @@ class AgentSession:
                     config.routing.max_fallbacks,
                     budget_tier=getattr(config.routing, "budget_tier", "low"),
                 )
+        self._active_loop: AgentLoop | None = None
 
     async def initialize_mcp(self) -> None:
         """Initialize external MCP servers and discover tools."""
@@ -427,52 +428,56 @@ class AgentSession:
         """
         loop_cfg = self.config.agent_loop
         registry = ToolRegistry(config=self.config)
-        self.mcp_manager.register_tools(registry)
-
-        # Load any configured tool plugins into the registry
-        if self.config.app.plugins:
-            for plugin_path in self.config.app.plugins:
-                registry.load_plugin_file(plugin_path)
-
-        # Prepare rich initial context combining environment and recent conversation history
-        conv_parts: list[str] = [build_environment_system_prompt(self.config)]
-        if self.history:
-            recent_turns = [m for m in self.history if m.role in ("user", "assistant")][-6:]
-            if recent_turns:
-                conv_summary = "\n".join(
-                    f"{m.role.upper()}: {(m.content or '')[:250]}" for m in recent_turns
-                )
-                conv_parts.append(f"Conversation Context:\n{conv_summary}")
-        initial_context = "\n\n".join(conv_parts)
-
-        max_cost = getattr(self.config.routing, "max_cost_usd", None) or getattr(
-            self.config.agent_loop, "max_cost_usd", None
-        )
-
-        loop = AgentLoop(
-            goal=goal,
-            registry=registry,
-            router=self.router,
-            max_iterations=loop_cfg.max_iterations,
-            plan_model=loop_cfg.plan_model_override or None,
-            reflect_model=loop_cfg.reflect_model_override or None,
-            config=self.config,
-            run_id=run_id,
-            initial_context=initial_context,
-            max_cost_usd=max_cost,
-            drift_detector=self.drift_detector,
-            auto_healing=self.auto_healing,
-        )
-
-
+        loop: AgentLoop | None = None
         try:
+            self.mcp_manager.register_tools(registry)
+
+            # Load any configured tool plugins into the registry
+            if self.config.app.plugins:
+                for plugin_path in self.config.app.plugins:
+                    registry.load_plugin_file(plugin_path)
+
+            # Prepare rich initial context combining environment and recent conversation history
+            conv_parts: list[str] = [build_environment_system_prompt(self.config)]
+            if self.history:
+                recent_turns = [m for m in self.history if m.role in ("user", "assistant")][-6:]
+                if recent_turns:
+                    conv_summary = "\n".join(
+                        f"{m.role.upper()}: {(m.content or '')[:250]}" for m in recent_turns
+                    )
+                    conv_parts.append(f"Conversation Context:\n{conv_summary}")
+            initial_context = "\n\n".join(conv_parts)
+
+            max_cost = getattr(self.config.routing, "max_cost_usd", None) or getattr(
+                self.config.agent_loop, "max_cost_usd", None
+            )
+
+            loop = AgentLoop(
+                goal=goal,
+                registry=registry,
+                router=self.router,
+                max_iterations=loop_cfg.max_iterations,
+                plan_model=loop_cfg.plan_model_override or None,
+                reflect_model=loop_cfg.reflect_model_override or None,
+                config=self.config,
+                run_id=run_id,
+                initial_context=initial_context,
+                max_cost_usd=max_cost,
+                drift_detector=self.drift_detector,
+                auto_healing=self.auto_healing,
+            )
+            self._active_loop = loop
+
             async with closing_loop_stream(loop.run()) as events:
                 async for event in events:
                     yield event
         finally:
-            cost = getattr(loop, "cumulative_cost_usd", 0.0)
-            if cost > 0.0:
-                self.cumulative_cost_usd += cost
+            self._active_loop = None
+            if loop is not None:
+                cost = getattr(loop, "cumulative_cost_usd", 0.0)
+                if cost > 0.0:
+                    self.cumulative_cost_usd += cost
+            await registry.aclose()
 
     async def auto_ground_workspace(self, root_dir: str | Path = ".") -> str | None:
         """Inspect git repository state and inject workspace context into system instructions."""
