@@ -30,14 +30,16 @@ async def close_resource_safely(
     resource: object | None,
     label: str,
     log: logging.Logger,
-) -> None:
+) -> bool:
     """Close an async resource without masking an active return value or exception."""
     if resource is None:
-        return
+        return True
     aclose = getattr(resource, "aclose", None)
     if aclose is None:
-        return
+        return True
     try:
         await aclose()
-    except Exception:
-        log.warning("Failed to close %s during cleanup", label, exc_info=True)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Failed to close %s during cleanup (%s)", label, type(exc).__name__)
+        return False
+    return True

@@ -1027,3 +1027,37 @@ async def test_watcher_attempt_repair_closes_loop_and_registry_and_honors_rollba
     assert loop_closed == expected_closed
     assert registry_closed == expected_closed
     tdd_runner.worktree_manager.remove_worktree.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_close_resource_safely_sanitizes_diagnostics_and_returns_status(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """F01: close_resource_safely returns bool status and never leaks exception message/traceback."""
+    import logging
+
+    from agentcli.agent.outcome import close_resource_safely
+
+    log = logging.getLogger("test.close_resource_safely")
+
+    class GoodResource:
+        async def aclose(self) -> None:
+            return None
+
+    class SecretFailingResource:
+        async def aclose(self) -> None:
+            raise RuntimeError("SYNTHETIC_SECRET_95")
+
+    assert await close_resource_safely(None, "test resource", log) is True
+    assert await close_resource_safely(GoodResource(), "test resource", log) is True
+
+    with caplog.at_level(logging.WARNING, logger="test.close_resource_safely"):
+        result = await close_resource_safely(SecretFailingResource(), "test resource", log)
+
+    assert result is False
+    formatter = logging.Formatter("%(levelname)s:%(name)s:%(message)s")
+    formatted = "\n".join(formatter.format(rec) for rec in caplog.records)
+    assert "SYNTHETIC_SECRET_95" not in formatted
+    assert "Traceback" not in formatted
+    assert "test resource" in formatted
+    assert "RuntimeError" in formatted
