@@ -206,3 +206,168 @@ async def test_tui_ctrl_c_cancels_active_loop_and_current_task() -> None:
         await asyncio.gather(dummy_task, return_exceptions=True)
     finally:
         await session.aclose()
+
+
+@pytest.mark.asyncio
+async def test_session_overlapping_run_loops_track_independently(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exiting a second overlapping run_loop must not clear the first invocation's active loop."""
+    import agentcli.session as session_mod
+
+    created_loops: list[Any] = []
+
+    class FakeRegistry:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def load_plugin_file(self, path: str) -> None:
+            pass
+
+        async def aclose(self) -> None:
+            pass
+
+    class FakeLoop:
+        cumulative_cost_usd = 0.0
+
+        def __init__(self, goal: str, *args: Any, **kwargs: Any) -> None:
+            self.goal = goal
+            self.cancelled = False
+            created_loops.append(self)
+
+        def cancel(self) -> None:
+            self.cancelled = True
+
+        async def run(self) -> AsyncIterator[LoopEvent]:
+            yield PlanEvent(iteration=1, plan=[], is_replan=False)
+            yield FinishEvent(iteration=1, summary=self.goal)
+
+    monkeypatch.setattr(session_mod, "ToolRegistry", FakeRegistry)
+    monkeypatch.setattr(session_mod, "AgentLoop", FakeLoop)
+
+    session = AgentSession(config=Config())
+    session.mcp_manager = MagicMock()
+    session.mcp_manager.register_tools = MagicMock()
+    session.mcp_manager.aclose = AsyncMock()
+
+    stream1 = session.run_loop("first")
+    stream2 = session.run_loop("second")
+    try:
+        ev1 = await anext(stream1)
+        assert isinstance(ev1, PlanEvent)
+        ev2 = await anext(stream2)
+        assert isinstance(ev2, PlanEvent)
+        assert len(created_loops) == 2
+        loop1, loop2 = created_loops
+
+        # Drain and close second invocation while first is still active
+        remaining2 = [e async for e in stream2]
+        assert any(isinstance(e, FinishEvent) and e.summary == "second" for e in remaining2)
+
+        # First invocation's loop must still be tracked (not cleared by second's finally)
+        assert session._active_loop is loop1
+        assert loop2 is not loop1
+
+        # Drain first invocation; active loop should now be cleared
+        remaining1 = [e async for e in stream1]
+        assert any(isinstance(e, FinishEvent) and e.summary == "first" for e in remaining1)
+        assert session._active_loop is None
+    finally:
+        await session.aclose()
+
+
+@pytest.mark.asyncio
+async def test_tui_ctrl_c_cancels_only_own_task_loop_when_overlapping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TUI Ctrl+C must cancel only the loop bound to its own _current_task, not overlapping loops."""
+    import agentcli.session as session_mod
+    from agentcli.ui.tui_app import TUIApplication
+
+    started: dict[str, asyncio.Event] = {
+        "tui-goal": asyncio.Event(),
+        "other-goal": asyncio.Event(),
+    }
+    loops_by_goal: dict[str, Any] = {}
+
+    class FakeRegistry:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def load_plugin_file(self, path: str) -> None:
+            pass
+
+        async def aclose(self) -> None:
+            pass
+
+    class FakeLoop:
+        cumulative_cost_usd = 0.0
+
+        def __init__(self, goal: str, *args: Any, **kwargs: Any) -> None:
+            self.goal = goal
+            self.cancel = MagicMock()
+            loops_by_goal[goal] = self
+
+        async def run(self) -> AsyncIterator[LoopEvent]:
+            yield PlanEvent(iteration=1, plan=[], is_replan=False)
+            started[self.goal].set()
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(session_mod, "ToolRegistry", FakeRegistry)
+    monkeypatch.setattr(session_mod, "AgentLoop", FakeLoop)
+
+    cfg = Config()
+    session = AgentSession(config=cfg)
+    session.mcp_manager = MagicMock()
+    session.mcp_manager.register_tools = MagicMock()
+    session.mcp_manager.aclose = AsyncMock()
+    tui = TUIApplication(session=session, config=cfg)
+
+    async def _drive(goal: str) -> None:
+        async for _ in session.run_loop(goal):
+            pass
+
+    tui_task = asyncio.create_task(_drive("tui-goal"))
+    other_task: asyncio.Task[None] | None = None
+    try:
+        await asyncio.wait_for(started["tui-goal"].wait(), timeout=2.0)
+        # Start an unrelated overlapping loop AFTER tui_task so shared _active_loop would be overwritten
+        other_task = asyncio.create_task(_drive("other-goal"))
+        await asyncio.wait_for(started["other-goal"].wait(), timeout=2.0)
+
+        tui._is_processing = True
+        tui._current_task = tui_task
+
+        cc_bindings = [b for b in tui.kb.bindings if b.keys == ("c-c",)]
+        assert cc_bindings
+        cc_bindings[0].handler(MagicMock())
+
+        loops_by_goal["tui-goal"].cancel.assert_called_once()
+        loops_by_goal["other-goal"].cancel.assert_not_called()
+
+        done, _ = await asyncio.wait({tui_task}, timeout=2.0)
+        assert tui_task in done and tui_task.cancelled()
+        assert not other_task.done() and other_task.cancelling() == 0
+
+        # Backward compatibility: explicit tui._active_loop is still honored
+        explicit_loop = MagicMock()
+        dummy_task = asyncio.create_task(asyncio.Event().wait())
+        try:
+            tui._is_processing = True
+            tui._current_task = dummy_task
+            tui._active_loop = explicit_loop  # type: ignore[attr-defined]
+            cc_bindings[0].handler(MagicMock())
+            explicit_loop.cancel.assert_called_once()
+            loops_by_goal["other-goal"].cancel.assert_not_called()
+        finally:
+            delattr(tui, "_active_loop")
+            dummy_task.cancel()
+            await asyncio.gather(dummy_task, return_exceptions=True)
+    finally:
+        tui_task.cancel()
+        if other_task is not None:
+            other_task.cancel()
+            await asyncio.gather(tui_task, other_task, return_exceptions=True)
+        else:
+            await asyncio.gather(tui_task, return_exceptions=True)
+        await session.aclose()

@@ -112,9 +112,13 @@ class TUIApplication:
                 and self._current_task is not None
                 and not self._current_task.done()
             ):
-                active_loop = getattr(self, "_active_loop", None) or getattr(
-                    self.session, "_active_loop", None
-                )
+                active_loop = getattr(self, "_active_loop", None)
+                if active_loop is None and self.session is not None:
+                    session_getter = getattr(type(self.session), "get_active_loop", None)
+                    if callable(session_getter):
+                        active_loop = self.session.get_active_loop(self._current_task)
+                    else:
+                        active_loop = getattr(self.session, "_active_loop", None)
                 if active_loop is not None:
                     active_loop.cancel()
                 self._current_task.cancel()

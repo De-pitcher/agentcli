@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
 from collections.abc import AsyncIterator
@@ -140,7 +141,8 @@ class AgentSession:
                     config.routing.max_fallbacks,
                     budget_tier=getattr(config.routing, "budget_tier", "low"),
                 )
-        self._active_loop: AgentLoop | None = None
+        self._active_loops: dict[object, tuple[asyncio.Task[Any] | None, AgentLoop]] = {}
+        self._manual_active_loop: AgentLoop | None = None
 
     async def initialize_mcp(self) -> None:
         """Initialize external MCP servers and discover tools."""
@@ -420,6 +422,28 @@ class AgentSession:
         """
         return self.config.agent_loop.enabled and is_agentic_task(user_text)
 
+    @property
+    def _active_loop(self) -> AgentLoop | None:
+        """Return the manually assigned or most recently registered active loop."""
+        if self._manual_active_loop is not None:
+            return self._manual_active_loop
+        if self._active_loops:
+            return next(reversed(self._active_loops.values()))[1]
+        return None
+
+    @_active_loop.setter
+    def _active_loop(self, loop: AgentLoop | None) -> None:
+        self._manual_active_loop = loop
+
+    def get_active_loop(self, task: asyncio.Task[Any] | None = None) -> AgentLoop | None:
+        """Return the active AgentLoop bound to *task*, falling back to manual/latest loop."""
+        if task is not None:
+            for loop_task, loop in reversed(self._active_loops.values()):
+                if loop_task is task:
+                    return loop
+            return self._manual_active_loop
+        return self._active_loop
+
     async def run_loop(self, goal: str, run_id: str | None = None) -> AsyncIterator[LoopEvent]:
         """Drive the Plan → Act → Reflect loop for a multi-step goal.
 
@@ -429,6 +453,7 @@ class AgentSession:
         loop_cfg = self.config.agent_loop
         registry = ToolRegistry(config=self.config)
         loop: AgentLoop | None = None
+        invocation_token = object()
         try:
             self.mcp_manager.register_tools(registry)
 
@@ -466,13 +491,13 @@ class AgentSession:
                 drift_detector=self.drift_detector,
                 auto_healing=self.auto_healing,
             )
-            self._active_loop = loop
+            self._active_loops[invocation_token] = (asyncio.current_task(), loop)
 
             async with closing_loop_stream(loop.run()) as events:
                 async for event in events:
                     yield event
         finally:
-            self._active_loop = None
+            self._active_loops.pop(invocation_token, None)
             if loop is not None:
                 cost = getattr(loop, "cumulative_cost_usd", 0.0)
                 if cost > 0.0:
