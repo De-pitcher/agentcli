@@ -577,9 +577,11 @@ async def test_effective_stdin_bytes_not_sent_twice(tmp_path: Path) -> None:
 
 
 def test_task_posix_escaped_trailing_space_preserved(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
     import agentcli.agent.attempts as module
 
-    monkeypatch.setattr(module.os, "name", "posix")
+    monkeypatch.setattr(module, "os", SimpleNamespace(name="posix", path=module.os.path))
     spec = ToolSpec("task_manager", "", {}, builtin=True)
     ledger = AttemptLedger()
     ledger.admit(spec, {"action": "run", "command": "worker arg\\ "})
