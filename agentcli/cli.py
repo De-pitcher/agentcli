@@ -1056,13 +1056,17 @@ async def run_chat(args: argparse.Namespace, config: Config) -> int:
                             loop_summary = UNVERIFIED_COMPLETION
                             try:
                                 with renderer.status_spinner(f"Running skill {manifest.name}..."):
-                                    async with closing_loop_stream(session.run_loop(rendered)) as events:
+                                    async with closing_loop_stream(
+                                        session.run_loop(rendered)
+                                    ) as events:
                                         async for event in events:
                                             renderer.render_loop_event(event, verbose=verbose)
                                             if isinstance(event, FinishEvent):
                                                 loop_summary = event.summary
                                                 if getattr(event, "output", None):
-                                                    loop_summary = f"{event.summary}\n\n{event.output}"
+                                                    loop_summary = (
+                                                        f"{event.summary}\n\n{event.output}"
+                                                    )
                                                 break
                                             elif isinstance(event, LoopErrorEvent):
                                                 loop_summary = f"[loop error] {event.error}"
@@ -1893,6 +1897,7 @@ async def run_mesh(args: argparse.Namespace, config: Config) -> int:
         )
         from .session import AgentSession
 
+        lifecycle_enabled = invocation_lifecycle_enabled()
         for ws_name in build_order:
             ws_obj = registry.get(ws_name)
             ws_path = ws_obj.resolved_path if ws_obj else Path.cwd()
@@ -1901,18 +1906,22 @@ async def run_mesh(args: argparse.Namespace, config: Config) -> int:
             scoped_task = f"In workspace '{ws_name}' ({ws_path}): {task_str}"
             completed = False
             error = UNVERIFIED_COMPLETION
-            async with closing_loop_stream(session.run_loop(scoped_task)) as events:
-                async for event in events:
-                    if isinstance(event, FinishEvent):
-                        completed = True
-                        break
-                    if isinstance(event, LoopErrorEvent):
-                        error = f"[loop error] {event.error}"
-                        break
-            if not completed:
-                print(f"Workspace [{ws_name}]: {error}")
-                return ExitCode.GENERAL_ERROR
-            print(f"Completed workspace: [{ws_name}]\n")
+            try:
+                async with closing_loop_stream(session.run_loop(scoped_task)) as events:
+                    async for event in events:
+                        if isinstance(event, FinishEvent):
+                            completed = True
+                            break
+                        if isinstance(event, LoopErrorEvent):
+                            error = f"[loop error] {event.error}"
+                            break
+                if not completed:
+                    print(f"Workspace [{ws_name}]: {error}")
+                    return ExitCode.GENERAL_ERROR
+                print(f"Completed workspace: [{ws_name}]\n")
+            finally:
+                if lifecycle_enabled:
+                    await close_resource_safely(session, "mesh session", logger)
 
         return ExitCode.SUCCESS
 

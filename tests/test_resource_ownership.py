@@ -434,6 +434,7 @@ async def test_session_run_loop_cleanup_error_does_not_mask_primary_outcome(
                     async for _ in session.run_loop("test goal"):
                         pass
             else:
+
                 async def _consume() -> None:
                     async for _ in session.run_loop("test goal"):
                         pass
@@ -797,3 +798,232 @@ async def test_invocation_lifecycle_close_launches_reraises_cancelled_error_afte
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(task, timeout=2.0)
     assert finished.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["normal", "error"])
+@pytest.mark.parametrize("lifecycle_flag", ["1", "0"])
+async def test_cli_run_mesh_closes_session_and_honors_rollback(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    outcome: str,
+    lifecycle_flag: str,
+) -> None:
+    """F2: run_mesh must close AgentSession on normal/error exits and honor =0 rollback."""
+    import agentcli.cli as cli_mod
+    import agentcli.mesh as mesh_mod
+    import agentcli.session as session_mod
+    from agentcli.agent.events import LoopErrorEvent
+
+    monkeypatch.setenv("AGENTCLI_INVOCATION_LIFECYCLE", lifecycle_flag)
+    session_closed = 0
+
+    class FakeSession:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        async def run_loop(self, goal: str) -> AsyncIterator[LoopEvent]:
+            if outcome == "error":
+                yield LoopErrorEvent(error="mesh boom")
+                return
+            yield FinishEvent(iteration=1, summary="mesh done")
+
+        async def aclose(self) -> None:
+            nonlocal session_closed
+            session_closed += 1
+
+    class FakeWorkspace:
+        def __init__(self) -> None:
+            self.resolved_path = tmp_path
+
+    class FakeWorkspaceRegistry:
+        def load_from_config(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def list_workspaces(self) -> list[Any]:
+            return [FakeWorkspace()]
+
+        def auto_discover(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def get(self, name: str) -> Any:
+            return FakeWorkspace()
+
+    class FakeGraph:
+        def __init__(self, registry: Any) -> None:
+            pass
+
+        def topological_sort(self, target_workspaces: Any = None) -> list[str]:
+            return ["pkg-a"]
+
+    monkeypatch.setattr(session_mod, "AgentSession", FakeSession)
+    monkeypatch.setattr(mesh_mod, "WorkspaceRegistry", FakeWorkspaceRegistry)
+    monkeypatch.setattr(mesh_mod, "ProjectDependencyGraph", FakeGraph)
+
+    cfg = Config()
+    args = argparse.Namespace(mesh_command="run", task="check", repos=None)
+    code = await cli_mod.run_mesh(args, cfg)
+
+    expected_code = (
+        cli_mod.ExitCode.SUCCESS if outcome == "normal" else cli_mod.ExitCode.GENERAL_ERROR
+    )
+    assert code == expected_code
+    expected_closed = 1 if lifecycle_flag == "1" else 0
+    assert session_closed == expected_closed
+
+
+@pytest.mark.parametrize("outcome", ["normal", "error"])
+@pytest.mark.parametrize("borrowed_registry", [False, True])
+@pytest.mark.parametrize("lifecycle_flag", ["1", "0"])
+def test_arena_runner_closes_owned_resources_preserves_borrowed_and_honors_rollback(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    outcome: str,
+    borrowed_registry: bool,
+    lifecycle_flag: str,
+) -> None:
+    """F2: BenchmarkRunner closes owned loop/registry, preserves borrowed registry, honors =0."""
+    import agentcli.arena.runner as runner_mod
+    from agentcli.arena.task import BenchmarkTask, TaskCategory
+
+    monkeypatch.setenv("AGENTCLI_INVOCATION_LIFECYCLE", lifecycle_flag)
+
+    owned_registry_closed = 0
+    loop_closed = 0
+
+    class FakeRegistry:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        async def aclose(self) -> None:
+            nonlocal owned_registry_closed
+            owned_registry_closed += 1
+
+    class FakeLoop:
+        cumulative_cost_usd = 0.01
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        async def run(self) -> AsyncIterator[LoopEvent]:
+            yield PlanEvent(iteration=1, plan=[], is_replan=False)
+            if outcome == "error":
+                raise RuntimeError("arena boom")
+            yield FinishEvent(iteration=1, summary="arena done")
+
+        async def aclose(self) -> None:
+            nonlocal loop_closed
+            loop_closed += 1
+
+    monkeypatch.setattr(runner_mod, "ToolRegistry", FakeRegistry)
+    monkeypatch.setattr(runner_mod, "AgentLoop", FakeLoop)
+
+    borrowed_reg = MagicMock()
+    borrowed_reg.aclose = AsyncMock()
+    runner = runner_mod.BenchmarkRunner(
+        config=Config(),
+        registry=borrowed_reg if borrowed_registry else None,
+    )
+    task = BenchmarkTask(
+        id="t1",
+        title="t1",
+        category=TaskCategory.BUG_FIX,
+        description="fix bug",
+        prompt="fix it",
+        max_iterations=1,
+        timeout_seconds=10,
+    )
+    _, _, _, err = runner._drive_agent_in_workspace(task, tmp_path)
+    if outcome == "error":
+        assert err == "arena boom"
+    else:
+        assert err is None
+
+    if lifecycle_flag == "1":
+        assert loop_closed == 1
+        assert owned_registry_closed == (0 if borrowed_registry else 1)
+    else:
+        assert loop_closed == 0
+        assert owned_registry_closed == 0
+    borrowed_reg.aclose.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["normal", "error"])
+@pytest.mark.parametrize("lifecycle_flag", ["1", "0"])
+async def test_watcher_attempt_repair_closes_loop_and_registry_and_honors_rollback(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    outcome: str,
+    lifecycle_flag: str,
+) -> None:
+    """F2: ContinuousTDDRunner.attempt_repair closes loop & registry and honors =0 rollback."""
+    import agentcli.watcher as watcher_mod
+
+    monkeypatch.setenv("AGENTCLI_INVOCATION_LIFECYCLE", lifecycle_flag)
+
+    registry_closed = 0
+    loop_closed = 0
+
+    class FakeRegistry:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        async def aclose(self) -> None:
+            nonlocal registry_closed
+            registry_closed += 1
+
+    class FakeLoop:
+        cumulative_cost_usd = 0.0
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        async def run(self) -> AsyncIterator[LoopEvent]:
+            yield PlanEvent(iteration=1, plan=[], is_replan=False)
+            if outcome == "error":
+                raise RuntimeError("watcher boom")
+            yield FinishEvent(iteration=1, summary="repaired")
+
+        async def aclose(self) -> None:
+            nonlocal loop_closed
+            loop_closed += 1
+
+    monkeypatch.setattr(watcher_mod, "ToolRegistry", FakeRegistry)
+    monkeypatch.setattr(watcher_mod, "AgentLoop", FakeLoop)
+
+    cfg = Config()
+    cfg.routing.enabled = False
+    tdd_runner = watcher_mod.ContinuousTDDRunner(config=cfg, root_dir=tmp_path)
+    tdd_runner.worktree_manager = MagicMock()
+    tdd_runner.worktree_manager.is_git_repo.return_value = True
+    tdd_runner.worktree_manager.create_worktree = AsyncMock(
+        return_value=(tmp_path, "repair-branch")
+    )
+    tdd_runner.worktree_manager.get_patch = AsyncMock(return_value="")
+    tdd_runner.worktree_manager.remove_worktree = AsyncMock()
+    tdd_runner.run_tests = AsyncMock(  # type: ignore[method-assign]
+        return_value=watcher_mod.TestExecutionResult(
+            passed=True,
+            return_code=0,
+            stdout="ok",
+            stderr="",
+            duration_seconds=0.1,
+            failure_summary="",
+        )
+    )
+
+    failure = watcher_mod.TestExecutionResult(
+        passed=False,
+        return_code=1,
+        stdout="FAILED",
+        stderr="",
+        duration_seconds=0.1,
+        failure_summary="1 failed",
+    )
+    ok = await tdd_runner.attempt_repair(failure)
+    assert ok is (outcome == "normal")
+    expected_closed = 1 if lifecycle_flag == "1" else 0
+    assert loop_closed == expected_closed
+    assert registry_closed == expected_closed
+    tdd_runner.worktree_manager.remove_worktree.assert_awaited_once()

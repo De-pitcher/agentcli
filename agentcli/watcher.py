@@ -19,8 +19,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .agent._invocation import invocation_lifecycle_enabled
 from .agent.events import LoopErrorEvent
 from .agent.loop import AgentLoop
+from .agent.outcome import close_resource_safely, closing_loop_stream
 from .agent.registry import ToolRegistry
 from .config import Config, WatcherConfig
 from .exit_codes import ExitCode
@@ -482,9 +484,12 @@ class ContinuousTDDRunner:
             return False
 
         self._log_info("🔧 Creating isolated git worktree for autonomous repair...")
+        lifecycle_enabled = invocation_lifecycle_enabled()
         worktree_dir: Path | None = None
         branch_name: str | None = None
         verify_result: TestExecutionResult | None = None
+        registry: Any = None
+        loop: Any = None
 
         try:
             worktree_dir, branch_name = await self.worktree_manager.create_worktree()
@@ -546,10 +551,11 @@ class ContinuousTDDRunner:
             self._log_info(
                 f"🤖 Running AgentLoop repair in worktree ({max_iter} max iterations)..."
             )
-            async for event in loop.run():
-                self.renderer.render_loop_event(event, verbose=False)
-                if isinstance(event, LoopErrorEvent):
-                    self._log_error(f"Repair loop error: {event.error}")
+            async with closing_loop_stream(loop.run()) as events:
+                async for event in events:
+                    self.renderer.render_loop_event(event, verbose=False)
+                    if isinstance(event, LoopErrorEvent):
+                        self._log_error(f"Repair loop error: {event.error}")
 
             cost = getattr(loop, "cumulative_cost_usd", 0.0)
             self.cumulative_cost_usd += cost
@@ -601,16 +607,23 @@ class ContinuousTDDRunner:
             self._log_error(f"Error during autonomous repair: {exc}")
             return False
         finally:
-            if worktree_dir and branch_name:
-                self._log_info("Cleaning up temporary worktree...")
-                keep_branch = (
-                    not self.watcher_config.auto_apply
-                    and verify_result is not None
-                    and verify_result.passed
-                )
-                await self.worktree_manager.remove_worktree(
-                    worktree_dir, None if keep_branch else branch_name
-                )
+            try:
+                if lifecycle_enabled:
+                    try:
+                        await close_resource_safely(loop, "watcher repair loop", logger)
+                    finally:
+                        await close_resource_safely(registry, "watcher repair registry", logger)
+            finally:
+                if worktree_dir and branch_name:
+                    self._log_info("Cleaning up temporary worktree...")
+                    keep_branch = (
+                        not self.watcher_config.auto_apply
+                        and verify_result is not None
+                        and verify_result.passed
+                    )
+                    await self.worktree_manager.remove_worktree(
+                        worktree_dir, None if keep_branch else branch_name
+                    )
 
     async def run(self, run_initial: bool = True) -> int:
         """Run continuous watch loop."""

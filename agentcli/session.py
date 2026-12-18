@@ -38,7 +38,6 @@ from .worktree.manager import WorktreeManager
 logger = logging.getLogger(__name__)
 
 
-
 @dataclass
 class SessionReply:
     stream: AsyncIterator[str]
@@ -132,8 +131,6 @@ class AgentSession:
         self.worktree_manager: WorktreeManager = WorktreeManager()
         self.active_worktree_path: Path | None = None
 
-
-
         if config.routing.enabled:
             self.registry = ModelRegistry(config.routing)
             if not forced_model:
@@ -220,7 +217,6 @@ class AgentSession:
             budget_ratio=self.config.memory.budget_ratio,
         )
         return self.compressor.compress(trimmed, max_context_tokens=target_window)
-
 
     def add_user_message(self, content: str, token_count: int | None = None) -> None:
         self.history.append(ChatMessage(role="user", content=content))

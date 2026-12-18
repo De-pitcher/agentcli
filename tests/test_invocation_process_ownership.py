@@ -562,9 +562,7 @@ async def test_registry_timeout_settles_admitted_launch_without_invocation_cance
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", gated)
     registry = ToolRegistry(
-        context=RunContext(
-            policy=RunPolicy(root=tmp_path, allow_execution=True, timeout_seconds=2)
-        )
+        context=RunContext(policy=RunPolicy(root=tmp_path, allow_execution=True, timeout_seconds=2))
     )
     manager = registry.context.tasks
     scope = LaunchScope(manager, "inv-timeout")
@@ -616,9 +614,7 @@ async def test_cleanup_all_tracks_and_bounds_late_cleanup_on_acquisition_timeout
     manager._acquisition_settle_seconds = 0.05
     scope = LaunchScope(manager, "inv-cleanup-bound")
     token = admitted_launch.set(scope)
-    starter = asyncio.create_task(
-        manager.start_task(f'"{sys.executable}" -u -c "input()"')
-    )
+    starter = asyncio.create_task(manager.start_task(f'"{sys.executable}" -u -c "input()"'))
     try:
         await asyncio.wait_for(entered.wait(), 5)
         child = scope.records[0]

@@ -319,11 +319,15 @@ class TUIApplication:
                         self.config.routing.max_cost_usd = cost_limit
                         self.state.budget_limit_usd = cost_limit
                         self.add_message(
-                            "system", f"Session budget ceiling set to: ${cost_limit:.4f} USD", timestamp
+                            "system",
+                            f"Session budget ceiling set to: ${cost_limit:.4f} USD",
+                            timestamp,
                         )
                     except ValueError:
                         self.add_message(
-                            "system", f"Invalid budget amount: '{val}'. Must be a positive number.", timestamp
+                            "system",
+                            f"Invalid budget amount: '{val}'. Must be a positive number.",
+                            timestamp,
                         )
             elif subcmd in ("tokens", "max-tokens"):
                 if not val:
@@ -334,7 +338,9 @@ class TUIApplication:
                         if self.session and hasattr(self.session, "governor"):
                             self.session.governor.set_budget(max_tokens=t_count)
                         self.add_message(
-                            "system", f"Session token budget ceiling set to: {t_count:,} tokens", timestamp
+                            "system",
+                            f"Session token budget ceiling set to: {t_count:,} tokens",
+                            timestamp,
                         )
                     except ValueError:
                         self.add_message("system", f"Invalid token count: '{val}'.", timestamp)
@@ -342,10 +348,14 @@ class TUIApplication:
                 if self.session and hasattr(self.session, "governor"):
                     self.session.governor.reset()
                     self.session.cumulative_cost_usd = 0.0
-                self.add_message("system", "Budget and cost counters reset for current session.", timestamp)
+                self.add_message(
+                    "system", "Budget and cost counters reset for current session.", timestamp
+                )
             else:
                 self.add_message(
-                    "system", f"Invalid budget tier '{subcmd}'. Choose from: low, medium, high, status, set, max-tokens, reset", timestamp
+                    "system",
+                    f"Invalid budget tier '{subcmd}'. Choose from: low, medium, high, status, set, max-tokens, reset",
+                    timestamp,
                 )
             return
 
@@ -563,7 +573,9 @@ class TUIApplication:
                     skills = self.session.skill_engine.list_available_skills()
                     if not skills:
                         self.add_message(
-                            "system", "No skills discovered in workspace or user directory.", timestamp
+                            "system",
+                            "No skills discovered in workspace or user directory.",
+                            timestamp,
                         )
                     else:
                         lines = [f"Available Skills ({len(skills)}):"]
@@ -652,15 +664,23 @@ class TUIApplication:
                 if subcmd in ("list", "ls") or len(parts) == 1:
                     wts = wt_mgr.list_worktrees()
                     if not wts:
-                        self.add_message("system", "No active Git worktrees. Create with /branch create <name>", timestamp)
+                        self.add_message(
+                            "system",
+                            "No active Git worktrees. Create with /branch create <name>",
+                            timestamp,
+                        )
                     else:
                         lines = [f"Active Worktrees ({len(wts)}):"]
                         for wt in wts:
-                            lines.append(f"  • [{wt.status.upper()}] {wt.branch} -> {wt.path} (base: {wt.base_ref})")
+                            lines.append(
+                                f"  • [{wt.status.upper()}] {wt.branch} -> {wt.path} (base: {wt.base_ref})"
+                            )
                         self.add_message("system", "\n".join(lines), timestamp)
                 elif subcmd in ("create", "add", "new"):
                     if not target:
-                        self.add_message("system", "Usage: /branch create <branch_name> [base_ref]", timestamp)
+                        self.add_message(
+                            "system", "Usage: /branch create <branch_name> [base_ref]", timestamp
+                        )
                     else:
                         c_parts = target.split(maxsplit=1)
                         b_name = c_parts[0].strip()
@@ -675,25 +695,39 @@ class TUIApplication:
                         except Exception as exc:  # noqa: BLE001
                             self.add_message("system", f"Error creating worktree: {exc}", timestamp)
                 elif subcmd == "diff":
-                    target_b = target or (wt_mgr.list_worktrees()[0].branch if wt_mgr.list_worktrees() else "")
+                    target_b = target or (
+                        wt_mgr.list_worktrees()[0].branch if wt_mgr.list_worktrees() else ""
+                    )
                     if not target_b:
                         self.add_message("system", "Usage: /branch diff <branch_name>", timestamp)
                     else:
                         try:
                             diff_res = wt_mgr.compute_diff(target_b)
-                            msg = diff_res if diff_res.strip() else f"No diff for sandbox '{target_b}'."
-                            self.add_message("system", f"--- Diff for {target_b} ---\n{msg}", timestamp)
+                            msg = (
+                                diff_res
+                                if diff_res.strip()
+                                else f"No diff for sandbox '{target_b}'."
+                            )
+                            self.add_message(
+                                "system", f"--- Diff for {target_b} ---\n{msg}", timestamp
+                            )
                         except Exception as exc:  # noqa: BLE001
                             self.add_message("system", f"Error computing diff: {exc}", timestamp)
                 elif subcmd in ("discard", "delete", "remove"):
                     if not target:
-                        self.add_message("system", "Usage: /branch discard <branch_name>", timestamp)
+                        self.add_message(
+                            "system", "Usage: /branch discard <branch_name>", timestamp
+                        )
                     else:
                         removed = wt_mgr.remove_worktree(target, force=True, delete_branch=True)
                         if removed:
-                            self.add_message("system", f"Pruned and discarded worktree '{target}'.", timestamp)
+                            self.add_message(
+                                "system", f"Pruned and discarded worktree '{target}'.", timestamp
+                            )
                         else:
-                            self.add_message("system", f"Failed to remove worktree '{target}'.", timestamp)
+                            self.add_message(
+                                "system", f"Failed to remove worktree '{target}'.", timestamp
+                            )
                 else:
                     self.add_message(
                         "system",
@@ -701,7 +735,9 @@ class TUIApplication:
                         timestamp,
                     )
             else:
-                self.add_message("system", "Worktree manager not available in active session.", timestamp)
+                self.add_message(
+                    "system", "Worktree manager not available in active session.", timestamp
+                )
             return
 
         if cmd in ("/healing", "/heal"):
@@ -763,14 +799,17 @@ class TUIApplication:
                 self.add_message("system", "Auto-healing not available in session.", timestamp)
             return
 
-
         if cmd in ("/budget", "/cost", "/tokens"):
             if self.session and hasattr(self.session, "governor"):
                 parts = text.split(maxsplit=2)
                 subcmd = parts[1].lower() if len(parts) > 1 else "status"
                 val = parts[2].strip() if len(parts) > 2 else ""
 
-                if cmd in ("/cost", "/tokens") or subcmd in ("status", "info", "show") or len(parts) == 1:
+                if (
+                    cmd in ("/cost", "/tokens")
+                    or subcmd in ("status", "info", "show")
+                    or len(parts) == 1
+                ):
                     self.add_message("system", self.session.governor.format_summary(), timestamp)
                 elif subcmd in ("set", "limit", "max-cost"):
                     if not val:
@@ -779,9 +818,15 @@ class TUIApplication:
                         try:
                             f_val = float(val.lstrip("$"))
                             self.session.governor.set_budget(max_cost_usd=f_val)
-                            self.add_message("system", f"Session budget ceiling set to: ${f_val:.4f} USD", timestamp)
+                            self.add_message(
+                                "system",
+                                f"Session budget ceiling set to: ${f_val:.4f} USD",
+                                timestamp,
+                            )
                         except ValueError:
-                            self.add_message("system", f"Invalid budget amount: '{val}'.", timestamp)
+                            self.add_message(
+                                "system", f"Invalid budget amount: '{val}'.", timestamp
+                            )
                 elif subcmd in ("tokens", "max-tokens"):
                     if not val:
                         self.add_message("system", "Usage: /budget max-tokens <count>", timestamp)
@@ -789,28 +834,45 @@ class TUIApplication:
                         try:
                             t_val = int(val.replace(",", ""))
                             self.session.governor.set_budget(max_tokens=t_val)
-                            self.add_message("system", f"Session token budget ceiling set to: {t_val:,} tokens", timestamp)
+                            self.add_message(
+                                "system",
+                                f"Session token budget ceiling set to: {t_val:,} tokens",
+                                timestamp,
+                            )
                         except ValueError:
                             self.add_message("system", f"Invalid token count: '{val}'.", timestamp)
                 elif subcmd in ("reset", "clear"):
                     self.session.governor.reset()
                     self.session.cumulative_cost_usd = 0.0
-                    self.add_message("system", "Budget and cost counters reset for current session.", timestamp)
+                    self.add_message(
+                        "system", "Budget and cost counters reset for current session.", timestamp
+                    )
                 elif subcmd in ("low", "medium", "high", "tier"):
                     tier_name = val if subcmd == "tier" else subcmd
                     if tier_name in ("low", "medium", "high"):
                         self.session.config.routing.budget_tier = tier_name
-                        self.add_message("system", f"Budget routing tier switched to: [{tier_name.upper()}]", timestamp)
+                        self.add_message(
+                            "system",
+                            f"Budget routing tier switched to: [{tier_name.upper()}]",
+                            timestamp,
+                        )
                     else:
-                        self.add_message("system", "Usage: /budget tier [low | medium | high]", timestamp)
+                        self.add_message(
+                            "system", "Usage: /budget tier [low | medium | high]", timestamp
+                        )
                 else:
-                    self.add_message("system", "Usage: /budget [status | set <amount> | max-tokens <count> | tier <low|med|high> | reset]", timestamp)
+                    self.add_message(
+                        "system",
+                        "Usage: /budget [status | set <amount> | max-tokens <count> | tier <low|med|high> | reset]",
+                        timestamp,
+                    )
             else:
-                self.add_message("system", "Budget governor not available in active session.", timestamp)
+                self.add_message(
+                    "system", "Budget governor not available in active session.", timestamp
+                )
             return
 
         if cmd == "/goal":
-
             parts = text.split(maxsplit=1)
             if len(parts) < 2 or not parts[1].strip():
                 self.add_message("system", "Usage: /goal <task description>", timestamp)
@@ -951,7 +1013,9 @@ class TUIApplication:
                     )
 
                     if isinstance(event, PlanEvent):
-                        self.add_subagent_event("planner", f"Plan generated: {len(event.plan)} step(s)")
+                        self.add_subagent_event(
+                            "planner", f"Plan generated: {len(event.plan)} step(s)"
+                        )
                     elif isinstance(event, StepStartEvent):
                         payload_summary = str(
                             event.payload.get("operation")
