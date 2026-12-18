@@ -751,13 +751,15 @@ async def test_agent_loop_aclose_runs_remaining_cleanups_on_cancelled_error() ->
     import agentcli.agent.loop as loop_mod
 
     loop = loop_mod.AgentLoop(goal="cancel during aclose")
+    real_reg_aclose = loop.registry.aclose  # type: ignore[attr-defined]
+    real_planner_aclose = loop.planner.aclose  # type: ignore[attr-defined]
     reflector_aclose = AsyncMock(side_effect=asyncio.CancelledError)
-    planner_aclose = AsyncMock()
-    registry_aclose = AsyncMock()
+    planner_aclose = AsyncMock(side_effect=real_planner_aclose)
+    registry_aclose = AsyncMock(side_effect=real_reg_aclose)
 
-    loop.reflector = MagicMock(aclose=reflector_aclose)
-    loop.planner = MagicMock(aclose=planner_aclose)
-    loop.registry = MagicMock(aclose=registry_aclose)
+    loop.reflector.aclose = reflector_aclose  # type: ignore[attr-defined]
+    loop.planner.aclose = planner_aclose  # type: ignore[attr-defined]
+    loop.registry.aclose = registry_aclose  # type: ignore[attr-defined]
 
     with pytest.raises(asyncio.CancelledError):
         await loop.aclose()
@@ -1061,3 +1063,139 @@ async def test_close_resource_safely_sanitizes_diagnostics_and_returns_status(
     assert "Traceback" not in formatted
     assert "test resource" in formatted
     assert "RuntimeError" in formatted
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_aclose_tracks_exact_owned_references_and_is_idempotent() -> None:
+    """F02: AgentLoop.aclose() must close only originally owned instances once, never swapped-in doubles."""
+    import agentcli.agent.loop as loop_mod
+
+    loop = loop_mod.AgentLoop(goal="g")
+    orig_registry = loop.registry
+    orig_planner = loop.planner
+    orig_reflector = loop.reflector
+
+    real_reg_aclose = orig_registry.aclose  # type: ignore[attr-defined]
+    real_planner_aclose = orig_planner.aclose  # type: ignore[attr-defined]
+    orig_reg_calls = 0
+    orig_planner_calls = 0
+
+    async def tracked_reg_aclose() -> None:
+        nonlocal orig_reg_calls
+        orig_reg_calls += 1
+        await real_reg_aclose()
+
+    async def tracked_planner_aclose() -> None:
+        nonlocal orig_planner_calls
+        orig_planner_calls += 1
+        await real_planner_aclose()
+
+    orig_reflector_aclose = AsyncMock()
+    orig_registry.aclose = tracked_reg_aclose  # type: ignore[attr-defined]
+    orig_planner.aclose = tracked_planner_aclose  # type: ignore[attr-defined]
+    orig_reflector.aclose = orig_reflector_aclose  # type: ignore[attr-defined]
+
+    borrowed_registry = MagicMock(aclose=AsyncMock())
+    borrowed_planner = MagicMock(aclose=AsyncMock())
+    borrowed_reflector = MagicMock(aclose=AsyncMock())
+    loop.registry = borrowed_registry
+    loop.planner = borrowed_planner
+    loop.reflector = borrowed_reflector
+
+    try:
+        await loop.aclose()
+        await loop.aclose()
+        assert orig_reg_calls == 1
+        assert orig_planner_calls == 1
+        assert orig_reflector_aclose.await_count == 1
+        assert borrowed_registry.aclose.await_count == 0
+        assert borrowed_planner.aclose.await_count == 0
+        assert borrowed_reflector.aclose.await_count == 0
+    finally:
+        if orig_reg_calls == 0:
+            await real_reg_aclose()
+        if orig_planner_calls == 0:
+            await real_planner_aclose()
+
+
+@pytest.mark.asyncio
+async def test_tool_registry_aclose_tracks_exact_owned_context_and_is_idempotent() -> None:
+    """F02: ToolRegistry.aclose() must close only originally owned context once, never swapped-in double."""
+    reg = ToolRegistry()
+    orig_context = reg.context
+    real_ctx_aclose = orig_context.aclose
+    orig_ctx_calls = 0
+
+    async def tracked_ctx_aclose() -> None:
+        nonlocal orig_ctx_calls
+        orig_ctx_calls += 1
+        await real_ctx_aclose()
+
+    orig_context.aclose = tracked_ctx_aclose  # type: ignore[method-assign]
+    borrowed_context = MagicMock(aclose=AsyncMock())
+    reg.context = borrowed_context
+
+    try:
+        await reg.aclose()
+        await reg.aclose()
+        assert orig_ctx_calls == 1
+        assert borrowed_context.aclose.await_count == 0
+    finally:
+        if orig_ctx_calls == 0:
+            await real_ctx_aclose()
+
+
+@pytest.mark.asyncio
+async def test_llm_reflector_aclose_tracks_exact_owned_client_and_is_idempotent() -> None:
+    """F02: LLMReflector.aclose() must close only originally owned client once, never swapped-in double."""
+    from agentcli.agent.reflector import LLMReflector
+
+    owned_client = MagicMock(aclose=AsyncMock())
+    borrowed_client = MagicMock(aclose=AsyncMock())
+    reflector = LLMReflector(client=owned_client, owns_client=True)
+    reflector.client = borrowed_client
+
+    await reflector.aclose()
+    await reflector.aclose()
+    assert owned_client.aclose.await_count == 1
+    assert borrowed_client.aclose.await_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_kind", ["runtime_error", "cancelled_error"])
+async def test_agent_session_aclose_isolates_failures_and_runs_all_teardown_steps(
+    failure_kind: str,
+) -> None:
+    """F03: AgentSession.aclose() must run all teardown steps even when client.aclose() fails."""
+    session = AgentSession(config=Config())
+    real_client = session.client
+    real_store = session.memory_store
+
+    exc: BaseException = (
+        RuntimeError("client boom") if failure_kind == "runtime_error" else asyncio.CancelledError()
+    )
+    mock_client = MagicMock(aclose=AsyncMock(side_effect=exc))
+    mock_mcp = MagicMock(aclose=AsyncMock())
+    mock_tasks = MagicMock(cleanup_all=AsyncMock())
+    mock_store = MagicMock(close=MagicMock())
+
+    session.client = mock_client
+    session.mcp_manager = mock_mcp
+    session.task_manager = mock_tasks
+    session.memory_store = mock_store
+
+    try:
+        if failure_kind == "runtime_error":
+            with pytest.raises(RuntimeError, match="client boom"):
+                await session.aclose()
+        else:
+            with pytest.raises(asyncio.CancelledError):
+                await session.aclose()
+
+        assert mock_mcp.aclose.await_count == 1
+        assert mock_tasks.cleanup_all.await_count == 1
+        assert mock_store.close.call_count == 1
+    finally:
+        await real_client.aclose()
+        if real_store is not None:
+            real_store.close()

@@ -184,11 +184,42 @@ class AgentSession:
             self.memory_store = None
 
     async def aclose(self) -> None:
-        await self.client.aclose()
-        await self.mcp_manager.aclose()
+        primary_base_exc: BaseException | None = None
+        primary_exc: Exception | None = None
+
+        def _record_error(exc: BaseException) -> None:
+            nonlocal primary_base_exc, primary_exc
+            if isinstance(exc, Exception):
+                if primary_exc is None:
+                    primary_exc = exc
+            elif primary_base_exc is None:
+                primary_base_exc = exc
+
+        try:
+            await self.client.aclose()
+        except BaseException as exc:  # noqa: BLE001
+            _record_error(exc)
+
+        try:
+            await self.mcp_manager.aclose()
+        except BaseException as exc:  # noqa: BLE001
+            _record_error(exc)
+
         if hasattr(self, "task_manager") and self.task_manager is not None:
-            await self.task_manager.cleanup_all()
-        self.close()
+            try:
+                await self.task_manager.cleanup_all()
+            except BaseException as exc:  # noqa: BLE001
+                _record_error(exc)
+
+        try:
+            self.close()
+        except BaseException as exc:  # noqa: BLE001
+            _record_error(exc)
+
+        if primary_base_exc is not None:
+            raise primary_base_exc
+        if primary_exc is not None:
+            raise primary_exc
 
     def __del__(self) -> None:
         self.close()

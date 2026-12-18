@@ -105,13 +105,19 @@ class AgentLoop:
             self.goal = goal
         self._owns_registry = registry is None
         self.registry: ExecutorProtocol = registry if registry is not None else ToolRegistry()
+        self._owned_registry: ExecutorProtocol | None = (
+            self.registry if self._owns_registry else None
+        )
         self._owns_planner = planner is None
         self.planner: PlannerProtocol = planner if planner is not None else PlannerAgent()
+        self._owned_planner: PlannerProtocol | None = self.planner if self._owns_planner else None
         self._config = config
         self._owns_reflector = reflector is None
+        self._owned_reflector: object | None = None
         if reflector is not None:
             self.reflector: ReflectorProtocol = reflector
         elif config is not None:
+            client: Any | None = None
             try:
                 from ..openrouter_client import OpenRouterClient
 
@@ -121,8 +127,12 @@ class AgentLoop:
                 )
             except Exception:  # noqa: BLE001
                 self.reflector = DefaultReflector()
+                self._owned_reflector = client if client is not None else self.reflector
+            else:
+                self._owned_reflector = self.reflector
         else:
             self.reflector = DefaultReflector()
+            self._owned_reflector = self.reflector
 
         self.router = router
         self.max_iterations = max_iterations
@@ -160,14 +170,20 @@ class AgentLoop:
         """Close only resources constructed and owned by this AgentLoop instance."""
         try:
             try:
-                if self._owns_reflector:
-                    await close_resource_safely(self.reflector, "loop reflector", logger)
+                reflector = self._owned_reflector
+                self._owned_reflector = None
+                if reflector is not None:
+                    await close_resource_safely(reflector, "loop reflector", logger)
             finally:
-                if self._owns_planner:
-                    await close_resource_safely(self.planner, "loop planner", logger)
+                planner = self._owned_planner
+                self._owned_planner = None
+                if planner is not None:
+                    await close_resource_safely(planner, "loop planner", logger)
         finally:
-            if self._owns_registry:
-                await close_resource_safely(self.registry, "loop registry", logger)
+            registry = self._owned_registry
+            self._owned_registry = None
+            if registry is not None:
+                await close_resource_safely(registry, "loop registry", logger)
 
     async def run(self) -> AsyncGenerator[LoopEvent, None]:
         """Drive the loop and yield LoopEvent objects.

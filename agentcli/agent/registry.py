@@ -111,6 +111,7 @@ class ToolRegistry:
         self._tool_configs = tool_configs or {}
         self.context = context or RunContext(config=config)
         self._owns_context = context is None
+        self._owned_context: RunContext | None = self.context if context is None else None
         self._config = config
         self._factories: dict[str, _ToolFactory] = {}
         self.specs: dict[str, ToolSpec] = {}
@@ -386,8 +387,10 @@ class ToolRegistry:
             active_ledger.reset(usage_token)
 
     async def aclose(self) -> None:
-        if self._owns_context:
-            await self.context.aclose()
+        context = self._owned_context
+        self._owned_context = None
+        if context is not None:
+            await context.aclose()
 
     # ------------------------------------------------------------------
     # Private helpers
