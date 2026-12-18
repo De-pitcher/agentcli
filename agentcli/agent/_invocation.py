@@ -93,12 +93,15 @@ class InvocationLifecycle:
         if not self._cancelled or self.launch_scope is None:
             return
         cleanup = asyncio.create_task(self.launch_scope.close())
+        cancelled = False
         while not cleanup.done():
             try:
                 await asyncio.shield(cleanup)
             except asyncio.CancelledError:
-                continue
+                cancelled = True
         await cleanup
+        if cancelled:
+            raise asyncio.CancelledError
 
     async def drain(self) -> None:
         for task in list(self.tasks):

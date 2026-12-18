@@ -190,8 +190,6 @@ class TaskManager:
                 start = asyncio.create_task(acquire())
                 assert state is not None
                 state.acquisition = start
-                if scope is not None:
-                    scope.starts.append((task, start))
                 await asyncio.shield(start)
                 task._reader_task = asyncio.create_task(self._read_stream(task))
             else:
@@ -199,7 +197,7 @@ class TaskManager:
                 task._reader_task = asyncio.create_task(self._read_stream(task))
         except asyncio.CancelledError:
             if enabled:
-                self._retain_late_cleanup(task, state.acquisition if state is not None else None)
+                self._retain_late_cleanup(task)
                 raise
             if task.process:
                 await self._stop_process(task)
@@ -237,7 +235,7 @@ class TaskManager:
             # for callers that later join/retry without an unhandled traceback.
             logger.debug("Process finalization incomplete")
 
-    def _retain_late_cleanup(self, task: BackgroundTask, start: asyncio.Task[None] | None) -> None:
+    def _retain_late_cleanup(self, task: BackgroundTask) -> None:
         state = self._finalizers.get(id(task))
         stop = self._request_stop(task)
         if state is not None:
@@ -265,7 +263,7 @@ class TaskManager:
             return
         done, _ = await asyncio.wait({stop}, timeout=self._acquisition_settle_seconds)
         if not done:
-            self._retain_late_cleanup(task, None)
+            self._retain_late_cleanup(task)
             return
         await asyncio.shield(stop)
 
@@ -492,15 +490,8 @@ class TaskManager:
                     task._reader_task.cancel()
                 await asyncio.gather(task._reader_task, return_exceptions=True)
             if task.process is not None:
-                if id(task) in self._finalizers:
-                    try:
-                        await self._stop_process(task)
-                    except Exception:  # noqa: BLE001 - continue other owned records
-                        logger.debug("Process finalization incomplete")
-                        continue
-                else:
-                    await self._stop_process(task)
-                if id(task) not in self._finalizers and task.process.stdin:
+                await self._stop_process(task)
+                if task.process.stdin:
                     task.process.stdin.close()
                     try:
                         await task.process.stdin.wait_closed()

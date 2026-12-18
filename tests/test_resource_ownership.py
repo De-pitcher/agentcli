@@ -742,3 +742,58 @@ async def test_invocation_lifecycle_disabled_restores_legacy_behavior(
         dummy_task.cancel()
         await asyncio.gather(dummy_task, return_exceptions=True)
         await tui_session.aclose()
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_aclose_runs_remaining_cleanups_on_cancelled_error() -> None:
+    """F1: If reflector.aclose raises CancelledError, planner and registry aclose must still run."""
+    import agentcli.agent.loop as loop_mod
+
+    loop = loop_mod.AgentLoop(goal="cancel during aclose")
+    reflector_aclose = AsyncMock(side_effect=asyncio.CancelledError)
+    planner_aclose = AsyncMock()
+    registry_aclose = AsyncMock()
+
+    loop.reflector = MagicMock(aclose=reflector_aclose)
+    loop.planner = MagicMock(aclose=planner_aclose)
+    loop.registry = MagicMock(aclose=registry_aclose)
+
+    with pytest.raises(asyncio.CancelledError):
+        await loop.aclose()
+
+    assert reflector_aclose.await_count == 1
+    assert planner_aclose.await_count == 1
+    assert registry_aclose.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_invocation_lifecycle_close_launches_reraises_cancelled_error_after_finish() -> None:
+    """F3: close_launches() must let launch_scope.close() finish and then re-raise CancelledError."""
+    from agentcli.agent._invocation import InvocationLifecycle
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    finished = asyncio.Event()
+
+    class FakeLaunchScope:
+        closed = False
+
+        async def close(self) -> None:
+            started.set()
+            await release.wait()
+            finished.set()
+
+    lifecycle = InvocationLifecycle("f3-owner")
+    lifecycle.launch_scope = FakeLaunchScope()  # type: ignore[assignment]
+    lifecycle.cancel()
+
+    task = asyncio.create_task(lifecycle.close_launches())
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+    task.cancel()
+    await asyncio.sleep(0)
+    assert not task.done()
+
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=2.0)
+    assert finished.is_set()

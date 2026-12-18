@@ -305,7 +305,6 @@ class ToolRegistry:
         dispatched = False
         admitted_scope: LaunchScope | None = None
         admitted_records = 0
-        admitted_starts = 0
         try:
             async with asyncio.timeout(self.context.policy.timeout_seconds):
                 validate(payload, {"type": "object"})
@@ -344,7 +343,6 @@ class ToolRegistry:
                 if authorized and scope is not None:
                     admitted_scope = scope
                     admitted_records = len(scope.records)
-                    admitted_starts = len(scope.starts)
                 try:
                     result: SubAgentResult = await agent.run(task)
                 finally:
@@ -369,7 +367,7 @@ class ToolRegistry:
                 return result
         except Exception as exc:  # noqa: BLE001
             if isinstance(exc, TimeoutError) and admitted_scope is not None:
-                await admitted_scope.settle_from(admitted_records, admitted_starts)
+                await admitted_scope.settle_from(admitted_records)
             logger.warning("ToolRegistry: tool '%s' raised unexpectedly: %s", agent_type, exc)
             result = SubAgentResult(
                 task_id=task.id,

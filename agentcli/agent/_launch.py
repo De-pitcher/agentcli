@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from contextvars import ContextVar
 from typing import TYPE_CHECKING
@@ -18,7 +17,6 @@ class LaunchScope:
         self.manager = manager
         self.owner_id = owner_id
         self.records: list[BackgroundTask] = []
-        self.starts: list[tuple[BackgroundTask, asyncio.Task[None]]] = []
         self.settle_seconds = 10.0
         self.closed = False
 
@@ -32,19 +30,15 @@ class LaunchScope:
         self.validate(manager)
         self.records.append(record)
 
-    async def _close_subset(
-        self,
-        records: list[BackgroundTask],
-        starts: list[tuple[BackgroundTask, asyncio.Task[None]]],
-    ) -> None:
+    async def _close_subset(self, records: list[BackgroundTask]) -> None:
         await self.manager._cleanup_records(records, self.settle_seconds)
 
-    async def settle_from(self, record_index: int, start_index: int) -> None:
-        await self._close_subset(self.records[record_index:], self.starts[start_index:])
+    async def settle_from(self, record_index: int) -> None:
+        await self._close_subset(self.records[record_index:])
 
     async def close(self) -> None:
         self.closed = True
-        await self._close_subset(self.records, self.starts)
+        await self._close_subset(self.records)
 
 
 invocation_launch: ContextVar[LaunchScope | None] = ContextVar("invocation_launch", default=None)

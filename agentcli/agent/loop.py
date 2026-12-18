@@ -158,12 +158,16 @@ class AgentLoop:
 
     async def aclose(self) -> None:
         """Close only resources constructed and owned by this AgentLoop instance."""
-        if self._owns_reflector:
-            await close_resource_safely(self.reflector, "loop reflector", logger)
-        if self._owns_planner:
-            await close_resource_safely(self.planner, "loop planner", logger)
-        if self._owns_registry:
-            await close_resource_safely(self.registry, "loop registry", logger)
+        try:
+            try:
+                if self._owns_reflector:
+                    await close_resource_safely(self.reflector, "loop reflector", logger)
+            finally:
+                if self._owns_planner:
+                    await close_resource_safely(self.planner, "loop planner", logger)
+        finally:
+            if self._owns_registry:
+                await close_resource_safely(self.registry, "loop registry", logger)
 
     async def run(self) -> AsyncGenerator[LoopEvent, None]:
         """Drive the loop and yield LoopEvent objects.
