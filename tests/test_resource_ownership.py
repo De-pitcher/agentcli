@@ -1607,10 +1607,10 @@ async def test_invocation_lifecycle_flag_sampled_once_across_mid_run_flip(
             loop_cancel_calls += 1
             super().cancel()
 
-        async def aclose(self) -> None:
+        async def aclose(self) -> bool:
             nonlocal loop_closed
             loop_closed += 1
-            await super().aclose()
+            return await super().aclose()
 
         async def _run_impl(self) -> AsyncGenerator[LoopEvent, None]:
             observed_lifecycles.append(self._invocation_lifecycle is not None)
@@ -1752,3 +1752,278 @@ async def test_task_manager_has_pending_cleanup_detects_cancelled_or_errored_sto
     await asyncio.gather(errored_task, return_exceptions=True)
     mgr._finalizers[id(rec)] = _Finalization(record=rec, late_cleanup=errored_task)
     assert mgr.has_pending_cleanup() is True
+
+
+@pytest.mark.asyncio
+async def test_start_task_tree_attachment_failure_marks_pending_cleanup_and_retains_watcher_worktree(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """R02: ProcessTree attachment failure must reap root, mark root_only/pending cleanup, and retain watcher worktree."""
+    import sys
+
+    import agentcli.agent.tasks as tasks_mod
+    import agentcli.watcher as watcher_mod
+
+    monkeypatch.setenv("AGENTCLI_INVOCATION_LIFECYCLE", "1")
+    original_process_tree = tasks_mod.ProcessTree
+
+    def _fail_process_tree(_pid: int) -> Any:
+        raise OSError("simulated attach failure")
+
+    monkeypatch.setattr(tasks_mod, "ProcessTree", _fail_process_tree)
+
+    cmd = f'"{sys.executable}" -c "import time; time.sleep(5)"'
+    policy = RunPolicy(root=tmp_path, allow_execution=True)
+    manager = tasks_mod.TaskManager(policy=policy)
+    try:
+        task = await manager.start_task(cmd, cwd=tmp_path)
+        assert task.status == "failed"
+
+        assert len(manager._tasks) == 1
+        state = manager._finalizers[id(task)]
+        assert task.process is not None and task.process.returncode is not None
+        assert state.tree_attach_failed is True
+        assert state.cleanup_status == "root_only"
+        assert manager.has_pending_cleanup() is True
+        assert manager._can_evict(task) is False
+        kill_res = await manager.kill_task(task.id)
+        assert kill_res["success"] is False
+
+        # Drive ContinuousTDDRunner.attempt_repair() with a RunContext whose tasks has this attachment-failure state
+        worktree_dir = tmp_path / "repair_worktree_r02"
+        worktree_dir.mkdir()
+
+        def _custom_run_context(*args: Any, **kwargs: Any) -> RunContext:
+            ctx = RunContext(*args, **kwargs)
+            ctx.tasks = manager
+            return ctx
+
+        class FakeRegistry:
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                self.context = kwargs.get("context")
+
+            async def aclose(self) -> None:
+                pass
+
+        class FakeLoop:
+            cumulative_cost_usd = 0.0
+
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                pass
+
+            async def run(self) -> AsyncIterator[LoopEvent]:
+                yield FinishEvent(iteration=1, summary="repaired")
+
+            async def aclose(self) -> bool:
+                return True
+
+        monkeypatch.setattr(watcher_mod, "RunContext", _custom_run_context, raising=False)
+        monkeypatch.setattr(watcher_mod, "ToolRegistry", FakeRegistry)
+        monkeypatch.setattr(watcher_mod, "AgentLoop", FakeLoop)
+
+        cfg = Config()
+        cfg.routing.enabled = False
+        cfg.watcher.auto_apply = True
+        tdd_runner = watcher_mod.ContinuousTDDRunner(config=cfg, root_dir=tmp_path)
+        tdd_runner.worktree_manager = MagicMock()
+        tdd_runner.worktree_manager.is_git_repo.return_value = True
+        tdd_runner.worktree_manager.create_worktree = AsyncMock(
+            return_value=(worktree_dir, "repair-branch")
+        )
+        tdd_runner.worktree_manager.get_patch = AsyncMock(return_value="diff --git a/x b/x\n")
+        tdd_runner.worktree_manager.apply_patch = AsyncMock(return_value=True)
+        tdd_runner.worktree_manager.remove_worktree = AsyncMock(return_value=True)
+        tdd_runner.run_tests = AsyncMock()  # type: ignore[method-assign]
+
+        failure = watcher_mod.TestExecutionResult(
+            passed=False,
+            return_code=1,
+            stdout="FAILED",
+            stderr="",
+            duration_seconds=0.1,
+            failure_summary="1 failed",
+        )
+        ok = await tdd_runner.attempt_repair(failure)
+        assert ok is False
+        tdd_runner.run_tests.assert_not_awaited()
+        tdd_runner.worktree_manager.apply_patch.assert_not_awaited()
+        tdd_runner.worktree_manager.remove_worktree.assert_not_awaited()
+    finally:
+        await manager.cleanup_all()
+
+    # Normal start_task + kill_task must record verified cleanup and no pending cleanup
+    monkeypatch.setattr(tasks_mod, "ProcessTree", original_process_tree)
+    normal_manager = tasks_mod.TaskManager(policy=policy)
+    try:
+        normal_task = await normal_manager.start_task(cmd, cwd=tmp_path)
+        normal_kill = await normal_manager.kill_task(normal_task.id)
+        assert normal_kill["success"] is True
+        normal_state = normal_manager._finalizers[id(normal_task)]
+        assert normal_state.tree_attach_failed is False
+        assert normal_state.cleanup_status == "verified"
+        assert normal_manager.has_pending_cleanup() is False
+    finally:
+        await normal_manager.cleanup_all()
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_aclose_reports_owned_resource_failure_to_watcher(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    tmp_path: Path,
+) -> None:
+    """R01: AgentLoop.aclose() must return bool, propagate failure via close_resource_safely, and fail watcher teardown."""
+    import logging
+
+    import agentcli.agent.loop as loop_mod
+    import agentcli.watcher as watcher_mod
+    from agentcli.agent.outcome import close_resource_safely
+
+    # 1. Failing owned reflector: planner and registry still closed, returns False, no secret/traceback in logs
+    loop1 = loop_mod.AgentLoop(goal="g")
+    real_planner_aclose = loop1.planner.aclose  # type: ignore[attr-defined]
+    real_registry_aclose = loop1.registry.aclose  # type: ignore[attr-defined]
+    planner_aclose = AsyncMock(side_effect=real_planner_aclose)
+    registry_aclose = AsyncMock(side_effect=real_registry_aclose)
+    loop1.reflector.aclose = AsyncMock(  # type: ignore[attr-defined]
+        side_effect=RuntimeError("SYNTHETIC_R01_SECRET")
+    )
+    loop1.planner.aclose = planner_aclose  # type: ignore[attr-defined]
+    loop1.registry.aclose = registry_aclose  # type: ignore[attr-defined]
+
+    with caplog.at_level(logging.WARNING, logger="agentcli.agent.loop"):
+        closed1 = await loop1.aclose()
+
+    assert closed1 is False
+    assert planner_aclose.await_count == 1
+    assert registry_aclose.await_count == 1
+    formatted = "\n".join(rec.getMessage() for rec in caplog.records) + "\n" + caplog.text
+    assert "SYNTHETIC_R01_SECRET" not in formatted
+    assert "Traceback" not in formatted
+
+    # 2. close_resource_safely propagates False from a failing AgentLoop.aclose()
+    loop2 = loop_mod.AgentLoop(goal="g")
+    loop2.reflector.aclose = AsyncMock(  # type: ignore[attr-defined]
+        side_effect=RuntimeError("SYNTHETIC_R01_SECRET")
+    )
+    test_logger = logging.getLogger("agentcli.test.r01")
+    assert await close_resource_safely(loop2, "loop", test_logger) is False
+
+    # 3. Clean AgentLoop returns True from both aclose() and close_resource_safely()
+    loop3 = loop_mod.AgentLoop(goal="g")
+    assert await loop3.aclose() is True
+    loop4 = loop_mod.AgentLoop(goal="g")
+    assert await close_resource_safely(loop4, "loop", test_logger) is True
+
+    # 4. ContinuousTDDRunner.attempt_repair() with an AgentLoop whose owned reflector fails aclose()
+    worktree_dir = tmp_path / "repair_worktree_r01"
+    worktree_dir.mkdir()
+
+    class FailingReflectorAgentLoop(loop_mod.AgentLoop):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            kwargs.pop("config", None)
+            super().__init__(*args, **kwargs)
+            self.reflector.aclose = AsyncMock(  # type: ignore[attr-defined]
+                side_effect=RuntimeError("SYNTHETIC_R01_SECRET")
+            )
+
+        async def run(self) -> AsyncGenerator[LoopEvent, None]:
+            yield FinishEvent(iteration=1, summary="repaired")
+
+    monkeypatch.setattr(watcher_mod, "AgentLoop", FailingReflectorAgentLoop)
+
+    cfg = Config()
+    cfg.routing.enabled = False
+    cfg.watcher.auto_apply = True
+    tdd_runner = watcher_mod.ContinuousTDDRunner(config=cfg, root_dir=tmp_path)
+    tdd_runner.worktree_manager = MagicMock()
+    tdd_runner.worktree_manager.is_git_repo.return_value = True
+    tdd_runner.worktree_manager.create_worktree = AsyncMock(
+        return_value=(worktree_dir, "repair-branch")
+    )
+    tdd_runner.worktree_manager.get_patch = AsyncMock(return_value="diff --git a/x b/x\n")
+    tdd_runner.worktree_manager.apply_patch = AsyncMock(return_value=True)
+    tdd_runner.worktree_manager.remove_worktree = AsyncMock(return_value=True)
+    tdd_runner.run_tests = AsyncMock()  # type: ignore[method-assign]
+
+    failure = watcher_mod.TestExecutionResult(
+        passed=False,
+        return_code=1,
+        stdout="FAILED",
+        stderr="",
+        duration_seconds=0.1,
+        failure_summary="1 failed",
+    )
+    ok = await tdd_runner.attempt_repair(failure)
+    assert ok is False
+    tdd_runner.run_tests.assert_not_awaited()
+    tdd_runner.worktree_manager.apply_patch.assert_not_awaited()
+    tdd_runner.worktree_manager.remove_worktree.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("initial_flag", "flipped_flag"), [("0", "1"), ("1", "0")])
+async def test_task_manager_start_task_honors_loop_sampled_lifecycle_across_mid_run_flip(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    initial_flag: str,
+    flipped_flag: str,
+) -> None:
+    """R04: TaskManager.start_task() must honor the loop-sampled lifecycle flag across a mid-run env flip."""
+    import sys
+
+    import agentcli.agent.loop as loop_mod
+    from agentcli.agent.events import StepResultEvent
+    from agentcli.agent.reflector import DefaultReflector
+    from agentcli.subagents.base import SubAgentResult, SubAgentTask, SubAgentType
+
+    monkeypatch.setenv("AGENTCLI_INVOCATION_LIFECYCLE", initial_flag)
+
+    cmd = f'"{sys.executable}" -c "import time; time.sleep(5)"'
+    context = RunContext(policy=RunPolicy(root=tmp_path, allow_execution=True))
+    registry = ToolRegistry(context=context)
+
+    class FlippingPlanner:
+        async def run(self, task: SubAgentTask) -> SubAgentResult:
+            monkeypatch.setenv("AGENTCLI_INVOCATION_LIFECYCLE", flipped_flag)
+            return SubAgentResult(
+                task_id=task.id,
+                agent_type=SubAgentType.PLANNER,
+                success=True,
+                output={
+                    "plan": [
+                        {
+                            "agent_type": "task_manager",
+                            "payload": {
+                                "action": "start",
+                                "command": cmd,
+                                "cwd": str(tmp_path),
+                            },
+                        }
+                    ]
+                },
+            )
+
+    loop = loop_mod.AgentLoop(
+        goal="start background task",
+        registry=registry,
+        planner=FlippingPlanner(),
+        reflector=DefaultReflector(),
+        max_iterations=1,
+    )
+    try:
+        events = [event async for event in loop.run()]
+        step_events = [e for e in events if isinstance(e, StepResultEvent)]
+        assert (
+            len(step_events) == 1
+            and step_events[0].result is not None
+            and step_events[0].result.success is True
+        )
+        assert len(registry.context.tasks._tasks) == 1
+        spawned_task = next(iter(registry.context.tasks._tasks.values()))
+        assert (id(spawned_task) in registry.context.tasks._finalizers) is (initial_flag == "1")
+    finally:
+        await loop.aclose()
+        await registry.aclose()
+        await context.aclose()

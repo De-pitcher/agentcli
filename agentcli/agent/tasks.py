@@ -11,7 +11,7 @@ import uuid
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from ..policy import RunPolicy
 from ..processes import ProcessTree, drain, spawn_options, terminate
@@ -72,6 +72,8 @@ class _Finalization:
     cleanup: asyncio.Task[None] | None = None
     tree_close_started: bool = False
     tree_close_failed: bool = False
+    tree_attach_failed: bool = False
+    cleanup_status: Literal["pending", "verified", "root_only", "unconfirmed"] = "pending"
     acquisition: asyncio.Task[None] | None = None
     late_cleanup: asyncio.Task[None] | None = None
     failed: bool = False
@@ -111,7 +113,7 @@ class TaskManager:
             return False
         if state.late_cleanup is not None and not state.late_cleanup.done():
             return False
-        if state.failed or state.tree_close_failed:
+        if state.failed or state.tree_close_failed or state.tree_attach_failed:
             return False
         if task.process is not None and task.process.returncode is None:
             return False
@@ -128,7 +130,7 @@ class TaskManager:
         if self._pending_late_cleanups:
             return True
         for state in self._finalizers.values():
-            if state.failed or state.tree_close_failed:
+            if state.failed or state.tree_close_failed or state.tree_attach_failed:
                 return True
             if state.acquisition is not None and not state.acquisition.done():
                 return True
@@ -171,9 +173,12 @@ class TaskManager:
         if scope is not None:
             scope.admit(self, task)
         self._tasks[task.id] = task
-        from ._invocation import invocation_lifecycle_enabled
+        from ._invocation import invocation_lifecycle_enabled, invocation_lifecycle_override
 
-        enabled = scope is not None or invocation_lifecycle_enabled()
+        override = invocation_lifecycle_override.get()
+        enabled = scope is not None or (
+            override if override is not None else invocation_lifecycle_enabled()
+        )
         state = _Finalization(task) if enabled else None
         if state is not None:
             self._finalizers[id(task)] = state
@@ -192,7 +197,13 @@ class TaskManager:
             )
             if state is not None:
                 state.process = task.process
-            task.tree = ProcessTree(task.process.pid)
+            try:
+                task.tree = ProcessTree(task.process.pid)
+            except Exception:
+                if state is not None:
+                    state.tree_attach_failed = True
+                    state.cleanup_status = "root_only"
+                raise
             if state is not None:
                 state.tree = task.tree
 
@@ -346,8 +357,12 @@ class TaskManager:
         try:
             await asyncio.shield(cleanup)
             state.failed = False
+            state.cleanup_status = (
+                "root_only" if (state.tree_close_failed or state.tree_attach_failed) else "verified"
+            )
         except Exception:
             state.failed = True
+            state.cleanup_status = "unconfirmed"
             if state.cleanup is cleanup:
                 state.cleanup = None
             raise
@@ -488,7 +503,12 @@ class TaskManager:
         )
         if state is not None:
             confirmed = task.process is None or task.process.returncode is not None
-            confirmed = confirmed and not state.failed and not state.tree_close_failed
+            confirmed = (
+                confirmed
+                and not state.failed
+                and not state.tree_close_failed
+                and not state.tree_attach_failed
+            )
             confirmed = confirmed and (state.acquisition is None or state.acquisition.done())
             confirmed = confirmed and (state.stop_task is None or state.stop_task.done())
         if not confirmed:

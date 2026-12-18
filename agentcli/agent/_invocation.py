@@ -6,6 +6,7 @@ import asyncio
 import logging
 import os
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from typing import Any, TypeVar
 
 from ._launch import LaunchScope
@@ -13,6 +14,10 @@ from ._launch import LaunchScope
 T = TypeVar("T")
 
 logger = logging.getLogger(__name__)
+
+invocation_lifecycle_override: ContextVar[bool | None] = ContextVar(
+    "invocation_lifecycle_override", default=None
+)
 
 
 def invocation_lifecycle_enabled() -> bool:

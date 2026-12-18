@@ -34,7 +34,11 @@ from ..openrouter_client import OpenRouterError, RateLimitedError
 from ..routing.router import Router
 from ..subagents.base import SubAgentResult, SubAgentTask, SubAgentType
 from ..subagents.planner import PlannerAgent
-from ._invocation import InvocationLifecycle, invocation_lifecycle_enabled
+from ._invocation import (
+    InvocationLifecycle,
+    invocation_lifecycle_enabled,
+    invocation_lifecycle_override,
+)
 from ._launch import LaunchScope, invocation_launch
 from .attempts import AttemptLedger
 from .drift_detector import DriftSeverity, PlanDriftDetector
@@ -167,24 +171,28 @@ class AgentLoop:
             if not task.done():
                 task.cancel()
 
-    async def aclose(self) -> None:
+    async def aclose(self) -> bool:
         """Close only resources constructed and owned by this AgentLoop instance."""
+        reflector_ok = True
+        planner_ok = True
+        registry_ok = True
         try:
             try:
                 reflector = self._owned_reflector
                 self._owned_reflector = None
                 if reflector is not None:
-                    await close_resource_safely(reflector, "loop reflector", logger)
+                    reflector_ok = await close_resource_safely(reflector, "loop reflector", logger)
             finally:
                 planner = self._owned_planner
                 self._owned_planner = None
                 if planner is not None:
-                    await close_resource_safely(planner, "loop planner", logger)
+                    planner_ok = await close_resource_safely(planner, "loop planner", logger)
         finally:
             registry = self._owned_registry
             self._owned_registry = None
             if registry is not None:
-                await close_resource_safely(registry, "loop registry", logger)
+                registry_ok = await close_resource_safely(registry, "loop registry", logger)
+        return reflector_ok and planner_ok and registry_ok
 
     async def run(self) -> AsyncGenerator[LoopEvent, None]:
         """Drive the loop and yield LoopEvent objects.
@@ -715,9 +723,13 @@ class AgentLoop:
                             else None
                         )
                         launch_token = invocation_launch.set(scope)
+                        lifecycle_token = invocation_lifecycle_override.set(
+                            self._invocation_lifecycle is not None
+                        )
                         try:
                             result = await self.registry.execute(agent_type, payload)
                         finally:
+                            invocation_lifecycle_override.reset(lifecycle_token)
                             invocation_launch.reset(launch_token)
                     except Exception:
                         failed = SubAgentResult(

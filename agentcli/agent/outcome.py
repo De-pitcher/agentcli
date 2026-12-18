@@ -38,8 +38,8 @@ async def close_resource_safely(
     if aclose is None:
         return True
     try:
-        await aclose()
+        result = await aclose()
     except Exception as exc:  # noqa: BLE001
         log.warning("Failed to close %s during cleanup (%s)", label, type(exc).__name__)
         return False
-    return True
+    return result is not False
