@@ -34,7 +34,7 @@ from prompt_toolkit.styles import Style
 
 from .. import __version__
 from ..agent._invocation import invocation_lifecycle_enabled
-from ..agent.outcome import UNVERIFIED_COMPLETION, closing_loop_stream
+from ..agent.outcome import UNVERIFIED_COMPLETION, close_resource_safely, closing_loop_stream
 from .prompt import SlashAndFileCompleter, resolve_slash_command
 
 if TYPE_CHECKING:
@@ -113,15 +113,21 @@ class TUIApplication:
                 and self._current_task is not None
                 and not self._current_task.done()
             ):
-                if invocation_lifecycle_enabled():
-                    active_loop = getattr(self, "_active_loop", None)
-                    if active_loop is None and self.session is not None:
-                        session_getter = getattr(type(self.session), "get_active_loop", None)
-                        if callable(session_getter):
-                            active_loop = self.session.get_active_loop(self._current_task)
-                        else:
-                            active_loop = getattr(self.session, "_active_loop", None)
-                    if active_loop is not None:
+                active_loop = getattr(self, "_active_loop", None)
+                if active_loop is None and self.session is not None:
+                    session_getter = getattr(type(self.session), "get_active_loop", None)
+                    if callable(session_getter):
+                        active_loop = self.session.get_active_loop(self._current_task)
+                    else:
+                        active_loop = getattr(self.session, "_active_loop", None)
+                if active_loop is not None:
+                    loop_lifecycle = getattr(active_loop, "_lifecycle_enabled", None)
+                    should_cancel_loop = (
+                        loop_lifecycle
+                        if isinstance(loop_lifecycle, bool)
+                        else invocation_lifecycle_enabled()
+                    )
+                    if should_cancel_loop:
                         active_loop.cancel()
                 self._current_task.cancel()
                 self.state.status_line = (
@@ -1295,14 +1301,12 @@ async def run_tui(args: argparse.Namespace, config: Config) -> int:
         forced_model=forced_model,
         session_id=resume_id,
     )
-    await session.initialize_mcp()
-
-    tui = TUIApplication(config=config, session=session)
-    app = tui.create_application()
-
     try:
+        await session.initialize_mcp()
+        tui = TUIApplication(config=config, session=session)
+        app = tui.create_application()
         await app.run_async()
     finally:
-        await session.aclose()
+        await close_resource_safely(session, "tui session", logger)
 
     return 0

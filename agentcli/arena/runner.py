@@ -55,19 +55,22 @@ class BenchmarkRunner:
         try:
             os.chdir(str(temp_dir))
             owns_registry = self.registry is None
-            registry = self.registry if self.registry is not None else ToolRegistry()
-            loop = AgentLoop(
-                goal=task.prompt,
-                registry=registry,
-                planner=self.planner,
-                max_iterations=task.max_iterations,
-                config=self.config,
-                plan_model=self.model,
-            )
 
             async def _drive() -> None:
                 nonlocal turns, tools, cost, err
+                registry: ToolRegistry | None = None
+                loop: AgentLoop | None = None
                 try:
+                    registry = self.registry if self.registry is not None else ToolRegistry()
+                    loop = AgentLoop(
+                        goal=task.prompt,
+                        registry=registry,
+                        planner=self.planner,
+                        max_iterations=task.max_iterations,
+                        config=self.config,
+                        plan_model=self.model,
+                    )
+                    loop._lifecycle_enabled = lifecycle_enabled
                     async with closing_loop_stream(loop.run()) as events:
                         async for ev in events:
                             if isinstance(ev, StepStartEvent):

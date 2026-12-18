@@ -1559,6 +1559,7 @@ async def run_goal(args: argparse.Namespace, config: Config) -> int:
             initial_context=initial_context,
             max_cost_usd=max_cost_usd,
         )
+        loop._lifecycle_enabled = lifecycle_enabled
 
         try:
             async with closing_loop_stream(loop.run()) as events:

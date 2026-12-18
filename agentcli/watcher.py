@@ -590,6 +590,7 @@ class ContinuousTDDRunner:
                 config=repair_config,
                 max_cost_usd=max_cost,
             )
+            loop._lifecycle_enabled = lifecycle_enabled
 
             self._log_info(
                 f"🤖 Running AgentLoop repair in worktree ({max_iter} max iterations)..."

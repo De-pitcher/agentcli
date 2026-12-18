@@ -520,6 +520,7 @@ class AgentSession:
                 drift_detector=self.drift_detector,
                 auto_healing=self.auto_healing,
             )
+            loop._lifecycle_enabled = lifecycle_enabled
             if lifecycle_enabled:
                 self._active_loops[invocation_token] = (asyncio.current_task(), loop)
 

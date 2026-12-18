@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import aclosing
 from pathlib import Path
 from typing import Any
@@ -1462,3 +1462,203 @@ async def test_watcher_attempt_repair_skips_verification_and_retains_worktree_on
     formatted = "\n".join(rec.getMessage() for rec in caplog.records)
     assert "SYNTHETIC_WATCHER_SECRET" not in formatted
     assert caplog.records
+
+
+@pytest.mark.asyncio
+async def test_run_tui_closes_session_on_init_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F07a: run_tui() must close session if initialize_mcp() raises before run_async()."""
+    import agentcli.session as session_mod
+    import agentcli.ui.tui_app as tui_mod
+
+    session_instance = MagicMock()
+    session_instance.initialize_mcp = AsyncMock(side_effect=RuntimeError("mcp init fail"))
+    session_instance.aclose = AsyncMock()
+
+    monkeypatch.setattr(session_mod, "AgentSession", MagicMock(return_value=session_instance))
+
+    args = argparse.Namespace(budget=None, max_cost=None, resume=None, model=None)
+    with pytest.raises(RuntimeError, match="mcp init fail"):
+        await tui_mod.run_tui(args, Config())
+
+    session_instance.aclose.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_run_tui_close_error_does_not_mask_run_error(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """F07a: session.aclose() failure in run_tui() must not mask app.run_async() error."""
+    import logging
+
+    import agentcli.session as session_mod
+    import agentcli.ui.tui_app as tui_mod
+
+    session_instance = MagicMock()
+    session_instance.initialize_mcp = AsyncMock()
+    session_instance.aclose = AsyncMock(side_effect=RuntimeError("SYNTHETIC_TUI_CLOSE_BOOM"))
+
+    fake_app = MagicMock()
+    fake_app.run_async = AsyncMock(side_effect=RuntimeError("ui boom"))
+    fake_tui = MagicMock()
+    fake_tui.create_application.return_value = fake_app
+
+    monkeypatch.setattr(session_mod, "AgentSession", MagicMock(return_value=session_instance))
+    monkeypatch.setattr(tui_mod, "TUIApplication", MagicMock(return_value=fake_tui))
+
+    args = argparse.Namespace(budget=None, max_cost=None, resume=None, model=None)
+    with (
+        caplog.at_level(logging.WARNING, logger="agentcli.ui.tui_app"),
+        pytest.raises(RuntimeError, match="ui boom"),
+    ):
+        await tui_mod.run_tui(args, Config())
+
+    session_instance.aclose.assert_awaited_once()
+    formatted = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert "tui session" in formatted
+    assert "RuntimeError" in formatted
+    assert "SYNTHETIC_TUI_CLOSE_BOOM" not in formatted
+
+
+@pytest.mark.parametrize("borrowed_registry", [False, True])
+def test_arena_runner_closes_owned_registry_when_loop_init_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    borrowed_registry: bool,
+) -> None:
+    """F07b: BenchmarkRunner must close owned ToolRegistry if AgentLoop.__init__ raises."""
+    import agentcli.arena.runner as runner_mod
+    from agentcli.arena.task import BenchmarkTask, TaskCategory
+
+    owned_registry_closed = 0
+
+    class FakeRegistry:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        async def aclose(self) -> None:
+            nonlocal owned_registry_closed
+            owned_registry_closed += 1
+
+    class FailingLoop:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            raise RuntimeError("loop init boom")
+
+    monkeypatch.setattr(runner_mod, "ToolRegistry", FakeRegistry)
+    monkeypatch.setattr(runner_mod, "AgentLoop", FailingLoop)
+
+    borrowed_reg = MagicMock(aclose=AsyncMock())
+    runner = runner_mod.BenchmarkRunner(
+        config=Config(),
+        registry=borrowed_reg if borrowed_registry else None,
+    )
+    task = BenchmarkTask(
+        id="t-init-fail",
+        title="t-init-fail",
+        category=TaskCategory.BUG_FIX,
+        description="fix bug",
+        prompt="fix it",
+        max_iterations=1,
+        timeout_seconds=10,
+    )
+    _, _, _, err = runner._drive_agent_in_workspace(task, tmp_path)
+    assert err == "loop init boom"
+    assert owned_registry_closed == (0 if borrowed_registry else 1)
+    borrowed_reg.aclose.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("initial_flag", "flipped_flag"), [("1", "0"), ("0", "1")])
+async def test_invocation_lifecycle_flag_sampled_once_across_mid_run_flip(
+    monkeypatch: pytest.MonkeyPatch,
+    initial_flag: str,
+    flipped_flag: str,
+) -> None:
+    """F08: Flipping AGENTCLI_INVOCATION_LIFECYCLE mid-run must not change an active invocation."""
+    import agentcli.agent.loop as loop_mod
+    import agentcli.session as session_mod
+    from agentcli.ui.tui_app import TUIApplication
+
+    monkeypatch.setenv("AGENTCLI_INVOCATION_LIFECYCLE", initial_flag)
+
+    registry_closed = 0
+    loop_closed = 0
+    observed_lifecycles: list[bool] = []
+    loop_cancel_calls = 0
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class TrackedRegistry:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def load_plugin_file(self, path: str) -> None:
+            pass
+
+        async def aclose(self) -> None:
+            nonlocal registry_closed
+            registry_closed += 1
+
+    class SpyAgentLoop(loop_mod.AgentLoop):
+        def cancel(self) -> None:
+            nonlocal loop_cancel_calls
+            loop_cancel_calls += 1
+            super().cancel()
+
+        async def aclose(self) -> None:
+            nonlocal loop_closed
+            loop_closed += 1
+            await super().aclose()
+
+        async def _run_impl(self) -> AsyncGenerator[LoopEvent, None]:
+            observed_lifecycles.append(self._invocation_lifecycle is not None)
+            started.set()
+            if initial_flag == "1":
+                await release.wait()
+            yield FinishEvent(iteration=1, summary="done")
+
+    monkeypatch.setattr(session_mod, "ToolRegistry", TrackedRegistry)
+    monkeypatch.setattr(session_mod, "AgentLoop", SpyAgentLoop)
+
+    cfg = Config()
+    session = AgentSession(config=cfg)
+    session.mcp_manager = MagicMock()
+
+    def _flip_env_on_register(_reg: Any) -> None:
+        monkeypatch.setenv("AGENTCLI_INVOCATION_LIFECYCLE", flipped_flag)
+
+    session.mcp_manager.register_tools = MagicMock(side_effect=_flip_env_on_register)
+    session.mcp_manager.aclose = AsyncMock()
+    tui = TUIApplication(session=session, config=cfg)
+
+    async def _drive() -> None:
+        async for _ in session.run_loop("flip goal"):
+            pass
+
+    task = asyncio.create_task(_drive())
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        if initial_flag == "1":
+            tui._is_processing = True
+            tui._current_task = task
+            cc_bindings = [b for b in tui.kb.bindings if b.keys == ("c-c",)]
+            assert cc_bindings
+            cc_bindings[0].handler(MagicMock())
+            assert loop_cancel_calls == 1
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=2.0)
+        else:
+            await asyncio.wait_for(task, timeout=2.0)
+
+        expected_enabled = initial_flag == "1"
+        assert observed_lifecycles == [expected_enabled]
+        assert loop_closed == (1 if expected_enabled else 0)
+        assert registry_closed == (1 if expected_enabled else 0)
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await session.aclose()

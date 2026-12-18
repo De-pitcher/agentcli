@@ -156,6 +156,7 @@ class AgentLoop:
         self._start_time: float | None = None
         self._active_invocation = False
         self._invocation_lifecycle: InvocationLifecycle | None = None
+        self._lifecycle_enabled: bool | None = None
 
     def cancel(self) -> None:
         """Explicitly cancel in-flight tasks in this loop run."""
@@ -202,7 +203,12 @@ class AgentLoop:
             return
         self._active_invocation = True
         try:
-            if invocation_lifecycle_enabled():
+            lifecycle_enabled = (
+                self._lifecycle_enabled
+                if self._lifecycle_enabled is not None
+                else invocation_lifecycle_enabled()
+            )
+            if lifecycle_enabled:
                 self._invocation_lifecycle = InvocationLifecycle(uuid.uuid4().hex)
                 if type(self.registry) is ToolRegistry:
                     manager = self.registry.context.tasks
