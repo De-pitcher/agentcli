@@ -534,3 +534,211 @@ async def test_cli_run_goal_cleanup_error_does_not_mask_exit_code(
     assert session_attempts == 1
     assert any("tool registry" in rec.message for rec in caplog.records)
     assert any("session" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_aclose_disposes_only_owned_resources(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AgentLoop.aclose() must close owned client/planner/registry and never close borrowed ones."""
+    import agentcli.agent.loop as loop_mod
+    import agentcli.openrouter_client as or_mod
+    import agentcli.subagents.planner as planner_mod
+    from agentcli.agent.reflector import LLMReflector
+
+    created_clients: list[Any] = []
+    registry_closed = 0
+
+    class FakeClient:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            self.closed = 0
+            created_clients.append(self)
+
+        async def aclose(self) -> None:
+            self.closed += 1
+
+    class FakeRegistry:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        async def aclose(self) -> None:
+            nonlocal registry_closed
+            registry_closed += 1
+
+    monkeypatch.setattr(or_mod, "OpenRouterClient", FakeClient)
+    monkeypatch.setattr(planner_mod, "OpenRouterClient", FakeClient)
+    monkeypatch.setattr(loop_mod, "ToolRegistry", FakeRegistry)
+
+    cfg = Config()
+    owned_loop = loop_mod.AgentLoop(goal="owned test", config=cfg)
+    # Trigger lazy client creation in owned default PlannerAgent
+    assert isinstance(owned_loop.planner, planner_mod.PlannerAgent)
+    await owned_loop.planner._get_client(cfg)
+    assert len(created_clients) == 2  # reflector client + planner client
+
+    await owned_loop.aclose()
+    assert all(c.closed == 1 for c in created_clients)
+    assert registry_closed == 1
+
+    # Borrowed/injected resources must NEVER be closed by AgentLoop.aclose()
+    borrowed_client: Any = FakeClient()
+    borrowed_reflector = LLMReflector(client=borrowed_client)
+    borrowed_planner = MagicMock()
+    borrowed_planner.aclose = AsyncMock()
+    borrowed_registry = MagicMock()
+    borrowed_registry.aclose = AsyncMock()
+
+    borrowed_loop = loop_mod.AgentLoop(
+        goal="borrowed test",
+        registry=borrowed_registry,
+        planner=borrowed_planner,
+        reflector=borrowed_reflector,
+        config=cfg,
+    )
+    await borrowed_loop.aclose()
+    assert borrowed_client.closed == 0
+    borrowed_planner.aclose.assert_not_awaited()
+    borrowed_registry.aclose.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_invocation_lifecycle_disabled_restores_legacy_behavior(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AGENTCLI_INVOCATION_LIFECYCLE=0 must disable new #95 cleanup and Ctrl+C loop cancel hooks."""
+    import agentcli.agent.loop as loop_mod
+    import agentcli.agent.registry as reg_mod
+    import agentcli.cli as cli_mod
+    import agentcli.session as session_mod
+    from agentcli.ui.tui_app import TUIApplication
+
+    monkeypatch.setenv("AGENTCLI_INVOCATION_LIFECYCLE", "0")
+
+    # 1. AgentSession.run_loop() skips active-loop tracking and registry/loop aclose()
+    session_reg_closed = 0
+    session_loop_closed = 0
+    observed_active_loop: list[Any] = []
+
+    class FakeSessionRegistry:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def load_plugin_file(self, path: str) -> None:
+            pass
+
+        async def aclose(self) -> None:
+            nonlocal session_reg_closed
+            session_reg_closed += 1
+
+    class FakeSessionLoop:
+        cumulative_cost_usd = 0.0
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        async def run(self) -> AsyncIterator[LoopEvent]:
+            observed_active_loop.append(session._active_loop)
+            yield FinishEvent(iteration=1, summary="done")
+
+        async def aclose(self) -> None:
+            nonlocal session_loop_closed
+            session_loop_closed += 1
+
+    monkeypatch.setattr(session_mod, "ToolRegistry", FakeSessionRegistry)
+    monkeypatch.setattr(session_mod, "AgentLoop", FakeSessionLoop)
+
+    session = AgentSession(config=Config())
+    session.mcp_manager = MagicMock()
+    session.mcp_manager.register_tools = MagicMock()
+    session.mcp_manager.aclose = AsyncMock()
+    try:
+        events = [e async for e in session.run_loop("legacy goal")]
+        assert any(isinstance(e, FinishEvent) for e in events)
+        assert observed_active_loop == [None]
+        assert session_reg_closed == 0
+        assert session_loop_closed == 0
+    finally:
+        await session.aclose()
+
+    # 2. cli.run_goal() skips loop/registry/session aclose()
+    cli_reg_closed = 0
+    cli_session_closed = 0
+    cli_loop_closed = 0
+
+    class FakeCliSession:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            self.mcp_manager = MagicMock()
+            self.mcp_manager.register_tools = MagicMock()
+
+        async def initialize_mcp(self) -> None:
+            pass
+
+        async def auto_ground_workspace(self) -> str | None:
+            return None
+
+        async def aclose(self) -> None:
+            nonlocal cli_session_closed
+            cli_session_closed += 1
+
+    class FakeCliRegistry:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def load_plugin_file(self, path: str) -> None:
+            pass
+
+        async def aclose(self) -> None:
+            nonlocal cli_reg_closed
+            cli_reg_closed += 1
+
+    class FakeCliLoop:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        async def run(self) -> AsyncIterator[LoopEvent]:
+            yield FinishEvent(iteration=1, summary="done")
+
+        async def aclose(self) -> None:
+            nonlocal cli_loop_closed
+            cli_loop_closed += 1
+
+    monkeypatch.setattr(cli_mod, "AgentSession", FakeCliSession)
+    monkeypatch.setattr(reg_mod, "ToolRegistry", FakeCliRegistry)
+    monkeypatch.setattr(loop_mod, "AgentLoop", FakeCliLoop)
+
+    cfg = Config()
+    cfg.routing.enabled = False
+    args = argparse.Namespace(
+        goal="legacy cli goal",
+        file=[],
+        model=None,
+        max_iterations=2,
+        max_cost=None,
+        no_rich=True,
+    )
+    code = await cli_mod.run_goal(args, cfg)
+    assert code == cli_mod.ExitCode.SUCCESS
+    assert cli_loop_closed == 0
+    assert cli_reg_closed == 0
+    assert cli_session_closed == 0
+
+    # 3. TUIApplication._handle_ctrl_c cancels _current_task without calling active_loop.cancel()
+    tui_session = AgentSession(config=cfg)
+    tui = TUIApplication(session=tui_session, config=cfg)
+    dummy_task = asyncio.create_task(asyncio.Event().wait())
+    try:
+        loop_mock = MagicMock()
+        tui._is_processing = True
+        tui._current_task = dummy_task
+        tui_session._active_loop = loop_mock
+
+        cc_bindings = [b for b in tui.kb.bindings if b.keys == ("c-c",)]
+        assert cc_bindings
+        cc_bindings[0].handler(MagicMock())
+
+        loop_mock.cancel.assert_not_called()
+        assert dummy_task.cancelling() > 0 or dummy_task.cancelled()
+    finally:
+        dummy_task.cancel()
+        await asyncio.gather(dummy_task, return_exceptions=True)
+        await tui_session.aclose()

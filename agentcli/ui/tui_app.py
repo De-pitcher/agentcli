@@ -33,6 +33,7 @@ from prompt_toolkit.layout.menus import CompletionsMenu
 from prompt_toolkit.styles import Style
 
 from .. import __version__
+from ..agent._invocation import invocation_lifecycle_enabled
 from ..agent.outcome import UNVERIFIED_COMPLETION, closing_loop_stream
 from .prompt import SlashAndFileCompleter, resolve_slash_command
 
@@ -112,15 +113,16 @@ class TUIApplication:
                 and self._current_task is not None
                 and not self._current_task.done()
             ):
-                active_loop = getattr(self, "_active_loop", None)
-                if active_loop is None and self.session is not None:
-                    session_getter = getattr(type(self.session), "get_active_loop", None)
-                    if callable(session_getter):
-                        active_loop = self.session.get_active_loop(self._current_task)
-                    else:
-                        active_loop = getattr(self.session, "_active_loop", None)
-                if active_loop is not None:
-                    active_loop.cancel()
+                if invocation_lifecycle_enabled():
+                    active_loop = getattr(self, "_active_loop", None)
+                    if active_loop is None and self.session is not None:
+                        session_getter = getattr(type(self.session), "get_active_loop", None)
+                        if callable(session_getter):
+                            active_loop = self.session.get_active_loop(self._current_task)
+                        else:
+                            active_loop = getattr(self.session, "_active_loop", None)
+                    if active_loop is not None:
+                        active_loop.cancel()
                 self._current_task.cancel()
                 self.state.status_line = (
                     "Cancelling current execution... Press [Ctrl+C] again to exit"

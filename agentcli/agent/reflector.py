@@ -218,11 +218,23 @@ class LLMReflector(DefaultReflector):
         client: OpenRouterClient | None = None,
         model: str | None = None,
         config: Config | None = None,
+        *,
+        owns_client: bool = False,
     ) -> None:
         super().__init__()
         self.client = client
         self.model = model
         self.config = config
+        self._owns_client = owns_client
+
+    async def aclose(self) -> None:
+        """Close the reflector's HTTP client only when owned by this reflector."""
+        if not self._owns_client:
+            return
+        client = self.client
+        self.client = None
+        if client is not None:
+            await client.aclose()
 
     async def areflect(
         self,

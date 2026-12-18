@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
+from .agent._invocation import invocation_lifecycle_enabled
 from .agent.events import (
     FinishEvent,
     LoopErrorEvent,
@@ -1484,8 +1485,10 @@ async def run_goal(args: argparse.Namespace, config: Config) -> int:
             return ExitCode.GENERAL_ERROR
 
     # 3. Auto-ground workspace git status if in a git repo
+    lifecycle_enabled = invocation_lifecycle_enabled()
     session = AgentSession(config=config)
     registry: Any = None
+    loop: Any = None
     try:
         try:
             await session.initialize_mcp()
@@ -1587,10 +1590,14 @@ async def run_goal(args: argparse.Namespace, config: Config) -> int:
         logger.error(UNVERIFIED_COMPLETION)
         return ExitCode.GENERAL_ERROR
     finally:
-        try:
-            await close_resource_safely(registry, "tool registry", logger)
-        finally:
-            await close_resource_safely(session, "session", logger)
+        if lifecycle_enabled:
+            try:
+                try:
+                    await close_resource_safely(loop, "agent loop", logger)
+                finally:
+                    await close_resource_safely(registry, "tool registry", logger)
+            finally:
+                await close_resource_safely(session, "session", logger)
 
 
 def _render_loop_event(event: object, *, verbose: bool) -> None:

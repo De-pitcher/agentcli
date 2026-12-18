@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .agent._invocation import invocation_lifecycle_enabled
 from .agent.checkpoints import CheckpointManager
 from .agent.drift_detector import PlanDriftDetector
 from .agent.events import LoopEvent
@@ -451,6 +452,7 @@ class AgentSession:
         Raises LoopIterationLimitError if the ceiling is hit.
         """
         loop_cfg = self.config.agent_loop
+        lifecycle_enabled = invocation_lifecycle_enabled()
         registry = ToolRegistry(config=self.config)
         loop: AgentLoop | None = None
         invocation_token = object()
@@ -491,18 +493,24 @@ class AgentSession:
                 drift_detector=self.drift_detector,
                 auto_healing=self.auto_healing,
             )
-            self._active_loops[invocation_token] = (asyncio.current_task(), loop)
+            if lifecycle_enabled:
+                self._active_loops[invocation_token] = (asyncio.current_task(), loop)
 
             async with closing_loop_stream(loop.run()) as events:
                 async for event in events:
                     yield event
         finally:
-            self._active_loops.pop(invocation_token, None)
+            if lifecycle_enabled:
+                self._active_loops.pop(invocation_token, None)
             if loop is not None:
                 cost = getattr(loop, "cumulative_cost_usd", 0.0)
                 if cost > 0.0:
                     self.cumulative_cost_usd += cost
-            await close_resource_safely(registry, "tool registry", logger)
+            if lifecycle_enabled:
+                try:
+                    await close_resource_safely(loop, "agent loop", logger)
+                finally:
+                    await close_resource_safely(registry, "tool registry", logger)
 
     async def auto_ground_workspace(self, root_dir: str | Path = ".") -> str | None:
         """Inspect git repository state and inject workspace context into system instructions."""
