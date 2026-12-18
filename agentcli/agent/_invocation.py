@@ -7,7 +7,7 @@ import logging
 import os
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
-from typing import Any, TypeVar
+from typing import Any, TypeVar, cast
 
 from ._launch import LaunchScope
 
@@ -52,7 +52,7 @@ class InvocationLifecycle:
     async def await_value(self, value: Awaitable[T]) -> T:
         """Borrow existing futures while retaining inline coroutine context."""
         if asyncio.isfuture(value):
-            return await asyncio.shield(value)
+            return cast(T, await asyncio.shield(value))
         return await value
 
     def check_completion(self, before: int) -> None:

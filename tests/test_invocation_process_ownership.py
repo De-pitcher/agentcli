@@ -297,6 +297,8 @@ async def test_invocation_cancel_reaps_windows_parent_and_descendant(
             result.output["plan"][0]["payload"]["command"] = f'"{sys.executable}" -u -c "{code}"'
             return result
 
+    if sys.platform != "win32":
+        return
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.OpenProcess.restype = wintypes.HANDLE
     kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]

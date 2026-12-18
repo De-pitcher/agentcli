@@ -291,6 +291,8 @@ async def test_native_zero_keeps_handle_and_reaps_root(
     monkeypatch.setenv("AGENTCLI_INVOCATION_LIFECYCLE", "1")
     manager = TaskManager(policy=RunPolicy(root=tmp_path, allow_execution=True))
     child = await manager.start_task(f'"{sys.executable}" -u -c "input()"')
+    if sys.platform != "win32":
+        return
     assert child.tree is not None
     tree = child.tree
     kernel = tree.kernel
