@@ -123,6 +123,21 @@ class TaskManager:
             and state.cleanup.exception() is None
         )
 
+    def has_pending_cleanup(self) -> bool:
+        """Return True if any background task or process finalizer still has unconfirmed cleanup."""
+        if self._pending_late_cleanups:
+            return True
+        for state in self._finalizers.values():
+            if state.failed or state.tree_close_failed:
+                return True
+            if state.acquisition is not None and not state.acquisition.done():
+                return True
+            if state.stop_task is not None and not state.stop_task.done():
+                return True
+            if state.late_cleanup is not None and not state.late_cleanup.done():
+                return True
+        return any(self._is_active(task) for task in self._tasks.values())
+
     async def start_task(self, command: str, cwd: str | Path | None = None) -> BackgroundTask:
         from ._launch import admitted_launch
 

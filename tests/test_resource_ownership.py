@@ -1199,3 +1199,266 @@ async def test_agent_session_aclose_isolates_failures_and_runs_all_teardown_step
         await real_client.aclose()
         if real_store is not None:
             real_store.close()
+
+
+@pytest.mark.asyncio
+async def test_watcher_attempt_repair_binds_tool_registry_to_worktree_run_context(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """F04: attempt_repair must bind ToolRegistry and its TaskManager to worktree_dir, not cwd."""
+    import agentcli.watcher as watcher_mod
+
+    caller_cwd = tmp_path / "caller_cwd"
+    worktree_dir = tmp_path / "repair_worktree"
+    caller_cwd.mkdir()
+    worktree_dir.mkdir()
+    monkeypatch.chdir(caller_cwd)
+
+    captured_registries: list[ToolRegistry] = []
+    real_tool_registry = watcher_mod.ToolRegistry
+
+    def _capture_registry(*args: Any, **kwargs: Any) -> ToolRegistry:
+        reg = real_tool_registry(*args, **kwargs)
+        captured_registries.append(reg)
+        return reg
+
+    async def _fake_loop_run(self: Any) -> AsyncIterator[LoopEvent]:
+        yield FinishEvent(iteration=1, summary="repaired")
+
+    monkeypatch.setattr(watcher_mod, "ToolRegistry", _capture_registry)
+    monkeypatch.setattr(watcher_mod.AgentLoop, "run", _fake_loop_run)
+
+    cfg = Config()
+    cfg.routing.enabled = False
+    tdd_runner = watcher_mod.ContinuousTDDRunner(config=cfg, root_dir=caller_cwd)
+    tdd_runner.worktree_manager = MagicMock()
+    tdd_runner.worktree_manager.is_git_repo.return_value = True
+    tdd_runner.worktree_manager.create_worktree = AsyncMock(
+        return_value=(worktree_dir, "repair-branch")
+    )
+    tdd_runner.worktree_manager.get_patch = AsyncMock(return_value="")
+    tdd_runner.worktree_manager.remove_worktree = AsyncMock(return_value=True)
+    tdd_runner.run_tests = AsyncMock(  # type: ignore[method-assign]
+        return_value=watcher_mod.TestExecutionResult(
+            passed=True,
+            return_code=0,
+            stdout="ok",
+            stderr="",
+            duration_seconds=0.1,
+            failure_summary="",
+        )
+    )
+
+    failure = watcher_mod.TestExecutionResult(
+        passed=False,
+        return_code=1,
+        stdout="FAILED",
+        stderr="",
+        duration_seconds=0.1,
+        failure_summary="1 failed",
+    )
+    ok = await tdd_runner.attempt_repair(failure)
+    assert ok is True
+    assert len(captured_registries) == 1
+    reg = captured_registries[0]
+    assert reg.context.policy.root == worktree_dir.resolve()
+    assert reg.context.tasks.policy.root == worktree_dir.resolve()
+    assert reg.context.policy.root != caller_cwd.resolve()
+
+
+@pytest.mark.asyncio
+async def test_watcher_attempt_repair_closes_resources_before_verification_and_only_once(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """F05: loop, registry, and repair_context must close once BEFORE run_tests/apply_patch."""
+    import agentcli.watcher as watcher_mod
+
+    worktree_dir = tmp_path / "repair_worktree"
+    worktree_dir.mkdir()
+    events: list[str] = []
+
+    real_run_context = RunContext
+
+    def _tracked_run_context(*args: Any, **kwargs: Any) -> RunContext:
+        ctx = real_run_context(*args, **kwargs)
+        orig_aclose = ctx.aclose
+
+        async def _aclose() -> None:
+            events.append("context.aclose")
+            await orig_aclose()
+
+        ctx.aclose = _aclose  # type: ignore[method-assign]
+        return ctx
+
+    class TrackedRegistry:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            self.context = kwargs.get("context")
+
+        async def aclose(self) -> None:
+            events.append("registry.aclose")
+
+    class TrackedLoop:
+        cumulative_cost_usd = 0.0
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        async def run(self) -> AsyncIterator[LoopEvent]:
+            yield FinishEvent(iteration=1, summary="repaired")
+
+        async def aclose(self) -> None:
+            events.append("loop.aclose")
+
+    monkeypatch.setattr(watcher_mod, "RunContext", _tracked_run_context, raising=False)
+    monkeypatch.setattr(watcher_mod, "ToolRegistry", TrackedRegistry)
+    monkeypatch.setattr(watcher_mod, "AgentLoop", TrackedLoop)
+
+    cfg = Config()
+    cfg.routing.enabled = False
+    cfg.watcher.auto_apply = True
+    tdd_runner = watcher_mod.ContinuousTDDRunner(config=cfg, root_dir=tmp_path)
+    tdd_runner.worktree_manager = MagicMock()
+    tdd_runner.worktree_manager.is_git_repo.return_value = True
+    tdd_runner.worktree_manager.create_worktree = AsyncMock(
+        return_value=(worktree_dir, "repair-branch")
+    )
+    tdd_runner.worktree_manager.get_patch = AsyncMock(return_value="diff --git a/x b/x\n")
+
+    async def _apply_patch(patch: str) -> bool:
+        events.append("apply_patch")
+        return True
+
+    async def _remove_worktree(wt: Path, branch: str | None = None) -> bool:
+        events.append("remove_worktree")
+        return True
+
+    async def _run_tests(
+        cwd: Path | None = None, timeout: float = 120.0
+    ) -> watcher_mod.TestExecutionResult:
+        events.append("run_tests")
+        return watcher_mod.TestExecutionResult(
+            passed=True,
+            return_code=0,
+            stdout="ok",
+            stderr="",
+            duration_seconds=0.1,
+            failure_summary="",
+        )
+
+    tdd_runner.worktree_manager.apply_patch = AsyncMock(side_effect=_apply_patch)
+    tdd_runner.worktree_manager.remove_worktree = AsyncMock(side_effect=_remove_worktree)
+    tdd_runner.run_tests = AsyncMock(side_effect=_run_tests)  # type: ignore[method-assign]
+
+    failure = watcher_mod.TestExecutionResult(
+        passed=False,
+        return_code=1,
+        stdout="FAILED",
+        stderr="",
+        duration_seconds=0.1,
+        failure_summary="1 failed",
+    )
+    ok = await tdd_runner.attempt_repair(failure)
+    assert ok is True
+    assert events.count("loop.aclose") == 1
+    assert events.count("registry.aclose") == 1
+    assert events.count("context.aclose") == 1
+    assert events.index("loop.aclose") < events.index("run_tests")
+    assert events.index("registry.aclose") < events.index("run_tests")
+    assert events.index("context.aclose") < events.index("run_tests")
+    assert events.index("run_tests") < events.index("apply_patch")
+    assert events.index("apply_patch") < events.index("remove_worktree")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_mode", ["registry_aclose_fails", "pending_task_cleanup"])
+async def test_watcher_attempt_repair_skips_verification_and_retains_worktree_on_unconfirmed_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    tmp_path: Path,
+    failure_mode: str,
+) -> None:
+    """F05: Unconfirmed cleanup must skip run_tests/apply_patch and retain worktree with warning."""
+    import logging
+
+    import agentcli.watcher as watcher_mod
+    from agentcli.agent.tasks import BackgroundTask, _Finalization
+
+    worktree_dir = tmp_path / "repair_worktree"
+    worktree_dir.mkdir()
+    real_run_context = RunContext
+
+    def _custom_run_context(*args: Any, **kwargs: Any) -> RunContext:
+        ctx = real_run_context(*args, **kwargs)
+        if failure_mode == "pending_task_cleanup":
+            stale = BackgroundTask(id="t-stale", command="sleep 60", cwd=str(worktree_dir))
+            ctx.tasks._tasks[stale.id] = stale
+            ctx.tasks._finalizers[id(stale)] = _Finalization(record=stale, failed=True)
+        return ctx
+
+    class FakeRegistry:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            self.context = kwargs.get("context")
+
+        async def aclose(self) -> None:
+            if failure_mode == "registry_aclose_fails":
+                raise RuntimeError("SYNTHETIC_WATCHER_SECRET")
+
+    class FakeLoop:
+        cumulative_cost_usd = 0.0
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        async def run(self) -> AsyncIterator[LoopEvent]:
+            yield FinishEvent(iteration=1, summary="repaired")
+
+        async def aclose(self) -> None:
+            pass
+
+    monkeypatch.setattr(watcher_mod, "RunContext", _custom_run_context, raising=False)
+    monkeypatch.setattr(watcher_mod, "ToolRegistry", FakeRegistry)
+    monkeypatch.setattr(watcher_mod, "AgentLoop", FakeLoop)
+
+    cfg = Config()
+    cfg.routing.enabled = False
+    cfg.watcher.auto_apply = True
+    tdd_runner = watcher_mod.ContinuousTDDRunner(config=cfg, root_dir=tmp_path)
+    tdd_runner.worktree_manager = MagicMock()
+    tdd_runner.worktree_manager.is_git_repo.return_value = True
+    tdd_runner.worktree_manager.create_worktree = AsyncMock(
+        return_value=(worktree_dir, "repair-branch")
+    )
+    tdd_runner.worktree_manager.get_patch = AsyncMock(return_value="diff --git a/x b/x\n")
+    tdd_runner.worktree_manager.apply_patch = AsyncMock(return_value=True)
+    tdd_runner.worktree_manager.remove_worktree = AsyncMock(return_value=True)
+    tdd_runner.run_tests = AsyncMock(  # type: ignore[method-assign]
+        return_value=watcher_mod.TestExecutionResult(
+            passed=True,
+            return_code=0,
+            stdout="ok",
+            stderr="",
+            duration_seconds=0.1,
+            failure_summary="",
+        )
+    )
+
+    failure = watcher_mod.TestExecutionResult(
+        passed=False,
+        return_code=1,
+        stdout="FAILED",
+        stderr="",
+        duration_seconds=0.1,
+        failure_summary="1 failed",
+    )
+    with caplog.at_level(logging.WARNING, logger="agentcli.watcher"):
+        ok = await tdd_runner.attempt_repair(failure)
+
+    assert ok is False
+    tdd_runner.run_tests.assert_not_awaited()
+    tdd_runner.worktree_manager.apply_patch.assert_not_awaited()
+    tdd_runner.worktree_manager.remove_worktree.assert_not_awaited()
+    formatted = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert "SYNTHETIC_WATCHER_SECRET" not in formatted
+    assert caplog.records

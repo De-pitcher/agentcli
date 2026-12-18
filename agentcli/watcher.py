@@ -28,6 +28,7 @@ from .config import Config, WatcherConfig
 from .exit_codes import ExitCode
 from .routing.registry import ModelRegistry
 from .routing.router import Router
+from .runtime import RunContext
 from .ui.render import ConsoleRenderer
 from .unicode import safe_print
 
@@ -488,8 +489,44 @@ class ContinuousTDDRunner:
         worktree_dir: Path | None = None
         branch_name: str | None = None
         verify_result: TestExecutionResult | None = None
+        repair_context: RunContext | None = None
+        tracked_context: RunContext | None = None
         registry: Any = None
         loop: Any = None
+        teardown_ok = True
+
+        async def _teardown_repair_resources() -> bool:
+            nonlocal loop, registry, repair_context, teardown_ok
+            current_loop = loop
+            loop = None
+            current_registry = registry
+            registry = None
+            current_context = repair_context
+            repair_context = None
+
+            loop_ok = True
+            registry_ok = True
+            context_ok = True
+            try:
+                try:
+                    if current_loop is not None:
+                        loop_ok = await close_resource_safely(
+                            current_loop, "watcher repair loop", logger
+                        )
+                finally:
+                    if current_registry is not None:
+                        registry_ok = await close_resource_safely(
+                            current_registry, "watcher repair registry", logger
+                        )
+            finally:
+                if current_context is not None:
+                    context_ok = await close_resource_safely(
+                        current_context, "watcher repair context", logger
+                    )
+
+            if not (loop_ok and registry_ok and context_ok):
+                teardown_ok = False
+            return teardown_ok
 
         try:
             worktree_dir, branch_name = await self.worktree_manager.create_worktree()
@@ -514,7 +551,13 @@ class ContinuousTDDRunner:
                     "path": str(worktree_dir),
                 },
             }
-            registry = ToolRegistry(tool_configs=tool_configs, config=repair_config)
+            repair_context = RunContext(config=repair_config, root=worktree_dir)
+            tracked_context = repair_context
+            registry = ToolRegistry(
+                tool_configs=tool_configs,
+                config=repair_config,
+                context=repair_context,
+            )
 
             router: Router | None = None
             if repair_config.routing.enabled and not self.watcher_config.model:
@@ -559,6 +602,21 @@ class ContinuousTDDRunner:
 
             cost = getattr(loop, "cumulative_cost_usd", 0.0)
             self.cumulative_cost_usd += cost
+
+            if lifecycle_enabled:
+                cleanup_ok = await _teardown_repair_resources()
+                pending_cleanup = (
+                    tracked_context is not None and tracked_context.tasks.has_pending_cleanup()
+                )
+                if not cleanup_ok or pending_cleanup:
+                    teardown_ok = False
+                    logger.warning(
+                        "Watcher repair cleanup unconfirmed; skipping verification and retaining worktree"
+                    )
+                    self._log_warning(
+                        "Repair resource cleanup is incomplete; skipping verification and retaining worktree."
+                    )
+                    return False
 
             self._log_info("🧪 Verifying repair inside isolated worktree...")
             verify_result = await self.run_tests(cwd=worktree_dir)
@@ -609,21 +667,31 @@ class ContinuousTDDRunner:
         finally:
             try:
                 if lifecycle_enabled:
-                    try:
-                        await close_resource_safely(loop, "watcher repair loop", logger)
-                    finally:
-                        await close_resource_safely(registry, "watcher repair registry", logger)
+                    await _teardown_repair_resources()
             finally:
                 if worktree_dir and branch_name:
-                    self._log_info("Cleaning up temporary worktree...")
-                    keep_branch = (
-                        not self.watcher_config.auto_apply
-                        and verify_result is not None
-                        and verify_result.passed
+                    pending_cleanup = (
+                        lifecycle_enabled
+                        and tracked_context is not None
+                        and tracked_context.tasks.has_pending_cleanup()
                     )
-                    await self.worktree_manager.remove_worktree(
-                        worktree_dir, None if keep_branch else branch_name
-                    )
+                    if lifecycle_enabled and (not teardown_ok or pending_cleanup):
+                        logger.warning(
+                            "Retaining watcher repair worktree because resource cleanup was not confirmed"
+                        )
+                        self._log_warning(
+                            "Retaining temporary worktree because repair cleanup was not confirmed."
+                        )
+                    else:
+                        self._log_info("Cleaning up temporary worktree...")
+                        keep_branch = (
+                            not self.watcher_config.auto_apply
+                            and verify_result is not None
+                            and verify_result.passed
+                        )
+                        await self.worktree_manager.remove_worktree(
+                            worktree_dir, None if keep_branch else branch_name
+                        )
 
     async def run(self, run_initial: bool = True) -> int:
         """Run continuous watch loop."""
