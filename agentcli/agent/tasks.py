@@ -76,6 +76,7 @@ class _Finalization:
     late_cleanup: asyncio.Task[None] | None = None
     failed: bool = False
     stop_requested: bool = False
+    stop_task: asyncio.Task[None] | None = None
 
 
 class TaskManager:
@@ -89,12 +90,23 @@ class TaskManager:
         self._finalizers: dict[int, _Finalization] = {}
         self._pending_late_cleanups: set[asyncio.Task[None]] = set()
 
+    def _is_active(self, task: BackgroundTask) -> bool:
+        state = self._finalizers.get(id(task))
+        process = state.process if state is not None else task.process
+        if process is not None and process.returncode is None:
+            return True
+        if state is not None and state.acquisition is not None and not state.acquisition.done():
+            return True
+        return task.status == "running"
+
     def _can_evict(self, task: BackgroundTask) -> bool:
         if task.status == "running":
             return False
         state = self._finalizers.get(id(task))
         if state is None:
             return True
+        if state.stop_task is not None and not state.stop_task.done():
+            return False
         if state.acquisition is not None and not state.acquisition.done():
             return False
         if state.late_cleanup is not None and not state.late_cleanup.done():
@@ -120,7 +132,7 @@ class TaskManager:
         work_dir = self.policy.command(command, cwd)
         if self._closed:
             raise RuntimeError("Task manager is closed")
-        if sum(t.status == "running" for t in self._tasks.values()) >= self.policy.max_tasks:
+        if sum(self._is_active(t) for t in self._tasks.values()) >= self.policy.max_tasks:
             raise ValueError("Active task limit reached")
         while len(self._tasks) >= self.policy.max_retained_tasks:
             completed = next((k for k, t in self._tasks.items() if self._can_evict(t)), None)
@@ -138,10 +150,12 @@ class TaskManager:
         self._tasks[task.id] = task
         from ._invocation import invocation_lifecycle_enabled
 
-        if scope is not None or invocation_lifecycle_enabled():
-            self._finalizers[id(task)] = _Finalization(task)
+        enabled = scope is not None or invocation_lifecycle_enabled()
+        state = _Finalization(task) if enabled else None
+        if state is not None:
+            self._finalizers[id(task)] = state
 
-        async def acquire() -> None:
+        async def acquire_impl() -> None:
             parts = shlex.split(command, posix=os.name != "nt")
             if os.name == "nt":
                 parts = [p.strip('"') for p in parts]
@@ -153,24 +167,39 @@ class TaskManager:
                 stdin=asyncio.subprocess.PIPE,
                 **spawn_options(self.policy),
             )
-            state = self._finalizers.get(id(task))
             if state is not None:
                 state.process = task.process
             task.tree = ProcessTree(task.process.pid)
             if state is not None:
                 state.tree = task.tree
-            task._reader_task = asyncio.create_task(self._read_stream(task))
+
+        async def acquire() -> None:
+            try:
+                await acquire_impl()
+            except Exception as exc:
+                if enabled:
+                    task.status = "failed"
+                    task.end_time = time.time()
+                    task.returncode = -1
+                    remaining = max(0, self.policy.max_output_bytes - len(task.buffer))
+                    task.buffer.extend(str(exc).encode("utf-8")[:remaining])
+                raise
 
         try:
-            if scope is not None:
+            if enabled:
                 start = asyncio.create_task(acquire())
-                self._finalizers[id(task)].acquisition = start
-                scope.starts.append((task, start))
+                assert state is not None
+                state.acquisition = start
+                if scope is not None:
+                    scope.starts.append((task, start))
                 await asyncio.shield(start)
+                task._reader_task = asyncio.create_task(self._read_stream(task))
             else:
                 await acquire()
+                task._reader_task = asyncio.create_task(self._read_stream(task))
         except asyncio.CancelledError:
-            if scope is not None:
+            if enabled:
+                self._retain_late_cleanup(task, state.acquisition if state is not None else None)
                 raise
             if task.process:
                 await self._stop_process(task)
@@ -184,63 +213,94 @@ class TaskManager:
             task.status = "failed"
             task.end_time = time.time()
             task.returncode = -1
-            task.buffer.extend(str(exc).encode("utf-8")[: self.policy.max_output_bytes])
+            if not enabled:
+                task.buffer.extend(str(exc).encode("utf-8")[: self.policy.max_output_bytes])
         return task
 
-    def _retain_late_cleanup(self, task: BackgroundTask, start: asyncio.Task[None]) -> None:
-        state = self._finalizers.get(id(task))
-        if state is None or state.record is not task or state.late_cleanup is not None:
-            return
-
-        async def settle() -> None:
-            try:
-                try:
-                    await asyncio.shield(start)
-                except (Exception, asyncio.CancelledError):  # noqa: BLE001 - owned start settled
-                    logger.debug("Invocation process launch incomplete")
-                await self._stop_owned_record(task)
-            except Exception:  # noqa: BLE001 - retain resource for manager recovery
-                state.failed = True
-                logger.debug("Invocation late process cleanup incomplete")
-
-        late_task = asyncio.create_task(settle())
-        state.late_cleanup = late_task
-        self._pending_late_cleanups.add(late_task)
-        late_task.add_done_callback(self._pending_late_cleanups.discard)
-
-    async def _settle_acquisition(self, task: BackgroundTask, state: _Finalization) -> bool:
-        start = state.acquisition
-        if start is None:
-            return True
-        try:
-            done, _ = await asyncio.wait({start}, timeout=self._acquisition_settle_seconds)
-        except asyncio.CancelledError:
-            self._retain_late_cleanup(task, start)
-            raise
-        if not done:
-            self._retain_late_cleanup(task, start)
-            logger.debug("Invocation process acquisition pending")
-            return False
-        return True
-
-    async def _stop_owned_record(self, task: BackgroundTask) -> None:
+    def _request_stop(self, task: BackgroundTask) -> asyncio.Task[None] | None:
         state = self._finalizers.get(id(task))
         if state is None or state.record is not task:
+            return None
+        stop = state.stop_task
+        if stop is not None and stop.done() and (stop.cancelled() or stop.exception() is not None):
+            state.stop_task = None
+        if state.stop_task is None:
+            state.stop_task = asyncio.create_task(self._perform_stop(task, state))
+            self._pending_late_cleanups.add(state.stop_task)
+            state.stop_task.add_done_callback(self._observe_stop)
+        return state.stop_task
+
+    def _observe_stop(self, stop: asyncio.Task[None]) -> None:
+        self._pending_late_cleanups.discard(stop)
+        if stop.cancelled() or stop.exception() is not None:
+            # Retrieve failures even after a deadline, retaining the Task result
+            # for callers that later join/retry without an unhandled traceback.
+            logger.debug("Process finalization incomplete")
+
+    def _retain_late_cleanup(self, task: BackgroundTask, start: asyncio.Task[None] | None) -> None:
+        state = self._finalizers.get(id(task))
+        stop = self._request_stop(task)
+        if state is not None:
+            state.late_cleanup = stop
+
+    async def _cleanup_records(self, records: list[BackgroundTask], timeout: float) -> None:
+        stops = {stop for task in records if (stop := self._request_stop(task)) is not None}
+        if not stops:
             return
-        if not await self._settle_acquisition(task, state):
+        done, pending = await asyncio.wait(stops, timeout=timeout)
+        for stop in done:
+            try:
+                stop.result()
+            except (Exception, asyncio.CancelledError):  # noqa: BLE001 - preserve all records
+                logger.debug("Process finalization incomplete")
+        for record in records:
+            state = self._finalizers.get(id(record))
+            if state is not None and state.stop_task in pending:
+                state.late_cleanup = state.stop_task
+                logger.debug("Process cleanup pending")
+
+    async def _stop_owned_record(self, task: BackgroundTask) -> None:
+        stop = self._request_stop(task)
+        if stop is None:
             return
-        if task.status == "running" and (state.process is None or state.process.returncode is None):
+        done, _ = await asyncio.wait({stop}, timeout=self._acquisition_settle_seconds)
+        if not done:
+            self._retain_late_cleanup(task, None)
+            return
+        await asyncio.shield(stop)
+
+    async def _perform_stop(self, task: BackgroundTask, state: _Finalization) -> None:
+        if state.acquisition is not None:
+            current = asyncio.current_task()
+            before = current.cancelling() if current is not None else 0
+            try:
+                await asyncio.shield(state.acquisition)
+            except asyncio.CancelledError:
+                if current is not None and current.cancelling() > before:
+                    raise
+                logger.debug("Process acquisition incomplete")
+            except Exception:  # noqa: BLE001 - acquisition failure already published
+                logger.debug("Process acquisition incomplete")
+        if state.process is not None and task._reader_task is None:
+            task._reader_task = asyncio.create_task(self._read_stream(task))
+        natural = state.process is not None and state.process.returncode is not None
+        if not natural and task.status == "running":
             state.stop_requested = True
-        await self._finalize_process(task)
+        try:
+            await self._finalize_process(task)
+        except Exception:
+            if task._reader_task is not None and not task._reader_task.done():
+                task._reader_task.cancel()
+                await asyncio.gather(task._reader_task, return_exceptions=True)
+            raise
+        if task._reader_task is not None:
+            await asyncio.shield(asyncio.gather(task._reader_task, return_exceptions=True))
         if state.process is None:
-            task.status = "killed" if task.status == "running" else task.status
+            if task.status == "running":
+                task.status = "killed"
             if task.end_time is None:
                 task.end_time = time.time()
-        if task._reader_task is not None:
-            if not task._reader_task.done():
-                task._reader_task.cancel()
-            await asyncio.gather(task._reader_task, return_exceptions=True)
-        if state.process is not None and state.process.returncode is not None:
+        elif state.process.returncode is not None:
             if state.stop_requested:
                 task.status = "killed"
             task.returncode = state.process.returncode
@@ -292,6 +352,14 @@ class TaskManager:
                 except (OSError, BrokenPipeError):
                     pass
 
+    def _record_interrupted_drain(self, task: BackgroundTask, reader: asyncio.Task[bool]) -> None:
+        if id(task) not in self._finalizers:
+            return
+        if reader.done() and not reader.cancelled() and reader.exception() is None:
+            task.truncated = reader.result()
+        else:
+            task.truncated = True
+
     async def _read_stream(self, task: BackgroundTask) -> None:
         proc = task.process
         if proc is None:
@@ -307,8 +375,10 @@ class TaskManager:
                 task.truncated = await reader
         except TimeoutError:
             task.status = "timed_out"
+            self._record_interrupted_drain(task, reader)
         except asyncio.CancelledError:
             task.status = "killed"
+            self._record_interrupted_drain(task, reader)
             raise
         finally:
             if id(task) in self._finalizers:
@@ -391,23 +461,32 @@ class TaskManager:
             task._reader_task.cancel()
             await asyncio.gather(task._reader_task, return_exceptions=True)
             task.status = "killed"
+        state = self._finalizers.get(id(task))
+        confirmed = not (
+            task.process is None and task._reader_task is None and task.status == "running"
+        )
+        if state is not None:
+            confirmed = task.process is None or task.process.returncode is not None
+            confirmed = confirmed and not state.failed and not state.tree_close_failed
+            confirmed = confirmed and (state.acquisition is None or state.acquisition.done())
+            confirmed = confirmed and (state.stop_task is None or state.stop_task.done())
+        if not confirmed:
+            return {
+                "success": False,
+                "task_id": task_id,
+                "status": task.status,
+                "error": "Process cleanup is incomplete",
+            }
         return {"success": True, "task_id": task_id, "status": task.status}
 
     async def cleanup_all(self) -> None:
         self._closed = True
-        for task in self._tasks.values():
-            state = self._finalizers.get(id(task))
-            if state is not None and state.acquisition is not None:
-                if not await self._settle_acquisition(task, state):
-                    continue
-                if state.late_cleanup is not None:
-                    done, _ = await asyncio.wait(
-                        {state.late_cleanup}, timeout=self._acquisition_settle_seconds
-                    )
-                    if not done:
-                        logger.debug("Invocation late process cleanup pending")
-                        continue
-                    await asyncio.shield(state.late_cleanup)
+        records = list(self._tasks.values())
+        enabled = [task for task in records if id(task) in self._finalizers]
+        await self._cleanup_records(enabled, self._acquisition_settle_seconds)
+        for task in records:
+            if id(task) in self._finalizers:
+                continue
             if task._reader_task:
                 if not task._reader_task.done():
                     task._reader_task.cancel()

@@ -37,29 +37,7 @@ class LaunchScope:
         records: list[BackgroundTask],
         starts: list[tuple[BackgroundTask, asyncio.Task[None]]],
     ) -> None:
-        if not records and not starts:
-            return
-        pending: set[int] = set()
-        deadline = asyncio.get_running_loop().time() + self.settle_seconds
-        for record, start in starts:
-            remaining = max(0.0, deadline - asyncio.get_running_loop().time())
-            done, _ = await asyncio.wait({start}, timeout=remaining)
-            if not done:
-                pending.add(id(record))
-                self.manager._retain_late_cleanup(record, start)
-                logger.debug("Invocation process acquisition pending")
-                continue
-            try:
-                await start
-            except (Exception, asyncio.CancelledError):  # noqa: BLE001 - owned start settled
-                logger.debug("Invocation process launch incomplete")
-        for record in records:
-            if id(record) in pending:
-                continue
-            try:
-                await self.manager._stop_owned_record(record)
-            except Exception:  # noqa: BLE001 - retain record and continue owned cleanup
-                logger.debug("Invocation process cleanup incomplete")
+        await self.manager._cleanup_records(records, self.settle_seconds)
 
     async def settle_from(self, record_index: int, start_index: int) -> None:
         await self._close_subset(self.records[record_index:], self.starts[start_index:])
