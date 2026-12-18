@@ -1662,3 +1662,93 @@ async def test_invocation_lifecycle_flag_sampled_once_across_mid_run_flip(
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
         await session.aclose()
+
+
+@pytest.mark.asyncio
+async def test_watcher_attempt_repair_retains_worktree_when_teardown_is_cancelled(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """F05: If registry.aclose() raises CancelledError during teardown, retain worktree and re-raise."""
+    import agentcli.watcher as watcher_mod
+
+    worktree_dir = tmp_path / "repair_worktree"
+    worktree_dir.mkdir()
+
+    class CancelledRegistry:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            self.context = kwargs.get("context")
+
+        async def aclose(self) -> None:
+            raise asyncio.CancelledError
+
+    class FakeLoop:
+        cumulative_cost_usd = 0.0
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        async def run(self) -> AsyncIterator[LoopEvent]:
+            yield FinishEvent(iteration=1, summary="repaired")
+
+        async def aclose(self) -> None:
+            pass
+
+    monkeypatch.setattr(watcher_mod, "ToolRegistry", CancelledRegistry)
+    monkeypatch.setattr(watcher_mod, "AgentLoop", FakeLoop)
+
+    cfg = Config()
+    cfg.routing.enabled = False
+    tdd_runner = watcher_mod.ContinuousTDDRunner(config=cfg, root_dir=tmp_path)
+    tdd_runner.worktree_manager = MagicMock()
+    tdd_runner.worktree_manager.is_git_repo.return_value = True
+    tdd_runner.worktree_manager.create_worktree = AsyncMock(
+        return_value=(worktree_dir, "repair-branch")
+    )
+    tdd_runner.worktree_manager.get_patch = AsyncMock(return_value="diff --git a/x b/x\n")
+    tdd_runner.worktree_manager.apply_patch = AsyncMock(return_value=True)
+    tdd_runner.worktree_manager.remove_worktree = AsyncMock(return_value=True)
+    tdd_runner.run_tests = AsyncMock()  # type: ignore[method-assign]
+
+    failure = watcher_mod.TestExecutionResult(
+        passed=False,
+        return_code=1,
+        stdout="FAILED",
+        stderr="",
+        duration_seconds=0.1,
+        failure_summary="1 failed",
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await tdd_runner.attempt_repair(failure)
+
+    tdd_runner.run_tests.assert_not_awaited()
+    tdd_runner.worktree_manager.remove_worktree.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_task_manager_has_pending_cleanup_detects_cancelled_or_errored_stop_task(
+    tmp_path: Path,
+) -> None:
+    """TaskManager.has_pending_cleanup() must treat done-but-cancelled/errored stop/late tasks as unconfirmed."""
+    from agentcli.agent.tasks import BackgroundTask, TaskManager, _Finalization
+
+    mgr = TaskManager(root_dir=tmp_path)
+    rec = BackgroundTask(
+        id="t-cancelled-stop", command="echo hi", cwd=str(tmp_path), status="killed"
+    )
+
+    cancelled_task: asyncio.Task[None] = asyncio.create_task(asyncio.sleep(10))
+    cancelled_task.cancel()
+    await asyncio.gather(cancelled_task, return_exceptions=True)
+
+    mgr._tasks[rec.id] = rec
+    mgr._finalizers[id(rec)] = _Finalization(record=rec, stop_task=cancelled_task)
+    assert mgr.has_pending_cleanup() is True
+
+    async def _boom() -> None:
+        raise RuntimeError("stop failed")
+
+    errored_task: asyncio.Task[None] = asyncio.create_task(_boom())
+    await asyncio.gather(errored_task, return_exceptions=True)
+    mgr._finalizers[id(rec)] = _Finalization(record=rec, late_cleanup=errored_task)
+    assert mgr.has_pending_cleanup() is True

@@ -504,28 +504,29 @@ class ContinuousTDDRunner:
             current_context = repair_context
             repair_context = None
 
-            loop_ok = True
-            registry_ok = True
-            context_ok = True
+            loop_ok = current_loop is None
+            registry_ok = current_registry is None
+            context_ok = current_context is None
             try:
                 try:
-                    if current_loop is not None:
-                        loop_ok = await close_resource_safely(
-                            current_loop, "watcher repair loop", logger
-                        )
+                    try:
+                        if current_loop is not None:
+                            loop_ok = await close_resource_safely(
+                                current_loop, "watcher repair loop", logger
+                            )
+                    finally:
+                        if current_registry is not None:
+                            registry_ok = await close_resource_safely(
+                                current_registry, "watcher repair registry", logger
+                            )
                 finally:
-                    if current_registry is not None:
-                        registry_ok = await close_resource_safely(
-                            current_registry, "watcher repair registry", logger
+                    if current_context is not None:
+                        context_ok = await close_resource_safely(
+                            current_context, "watcher repair context", logger
                         )
             finally:
-                if current_context is not None:
-                    context_ok = await close_resource_safely(
-                        current_context, "watcher repair context", logger
-                    )
-
-            if not (loop_ok and registry_ok and context_ok):
-                teardown_ok = False
+                if not (loop_ok and registry_ok and context_ok):
+                    teardown_ok = False
             return teardown_ok
 
         try:

@@ -132,9 +132,17 @@ class TaskManager:
                 return True
             if state.acquisition is not None and not state.acquisition.done():
                 return True
-            if state.stop_task is not None and not state.stop_task.done():
+            if state.stop_task is not None and (
+                not state.stop_task.done()
+                or state.stop_task.cancelled()
+                or state.stop_task.exception() is not None
+            ):
                 return True
-            if state.late_cleanup is not None and not state.late_cleanup.done():
+            if state.late_cleanup is not None and (
+                not state.late_cleanup.done()
+                or state.late_cleanup.cancelled()
+                or state.late_cleanup.exception() is not None
+            ):
                 return True
         return any(self._is_active(task) for task in self._tasks.values())
 
