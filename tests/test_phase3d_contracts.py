@@ -17,6 +17,11 @@ from agentcli.session import AgentSession
 from agentcli.subagents.base import SubAgentResult, SubAgentTask, SubAgentType
 
 
+@pytest.fixture(autouse=True)
+def _hermetic_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+
+
 @pytest.mark.asyncio
 async def test_tui_cancels_current_task_with_no_active_loop() -> None:
     from agentcli.ui.tui_app import TUIApplication

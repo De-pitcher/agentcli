@@ -20,6 +20,11 @@ from agentcli.runtime import RunContext
 from agentcli.session import AgentSession
 
 
+@pytest.fixture(autouse=True)
+def _hermetic_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+
+
 @pytest.mark.asyncio
 async def test_tool_registry_aclose_preserves_borrowed_context(tmp_path: Path) -> None:
     """Borrowed RunContext (_owns_context=False) must NOT be closed by ToolRegistry.aclose()."""
