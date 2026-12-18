@@ -1,5 +1,8 @@
 """Shared wording when a loop ends without terminal completion evidence."""
 
+from __future__ import annotations
+
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -21,3 +24,20 @@ async def closing_loop_stream(
         close = getattr(stream, "aclose", None)
         if close is not None:
             await close()
+
+
+async def close_resource_safely(
+    resource: object | None,
+    label: str,
+    log: logging.Logger,
+) -> None:
+    """Close an async resource without masking an active return value or exception."""
+    if resource is None:
+        return
+    aclose = getattr(resource, "aclose", None)
+    if aclose is None:
+        return
+    try:
+        await aclose()
+    except Exception:
+        log.warning("Failed to close %s during cleanup", label, exc_info=True)

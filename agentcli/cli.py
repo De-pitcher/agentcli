@@ -19,7 +19,7 @@ from .agent.events import (
     StepStartEvent,
 )
 from .agent.loop import LoopIterationLimitError
-from .agent.outcome import UNVERIFIED_COMPLETION, closing_loop_stream
+from .agent.outcome import UNVERIFIED_COMPLETION, close_resource_safely, closing_loop_stream
 from .config import Config, ConfigError, init_config, load_config
 from .exit_codes import ExitCode
 from .files import FileReadError, expand_file_references, load_agents_md
@@ -1588,10 +1588,9 @@ async def run_goal(args: argparse.Namespace, config: Config) -> int:
         return ExitCode.GENERAL_ERROR
     finally:
         try:
-            if registry is not None:
-                await registry.aclose()
+            await close_resource_safely(registry, "tool registry", logger)
         finally:
-            await session.aclose()
+            await close_resource_safely(session, "session", logger)
 
 
 def _render_loop_event(event: object, *, verbose: bool) -> None:

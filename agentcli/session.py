@@ -12,7 +12,7 @@ from .agent.checkpoints import CheckpointManager
 from .agent.drift_detector import PlanDriftDetector
 from .agent.events import LoopEvent
 from .agent.loop import AgentLoop, is_agentic_task
-from .agent.outcome import UNVERIFIED_COMPLETION, closing_loop_stream
+from .agent.outcome import UNVERIFIED_COMPLETION, close_resource_safely, closing_loop_stream
 from .agent.registry import ToolRegistry
 from .agent.rollback import AutoHealingManager
 from .agent.tasks import TaskManager
@@ -502,7 +502,7 @@ class AgentSession:
                 cost = getattr(loop, "cumulative_cost_usd", 0.0)
                 if cost > 0.0:
                     self.cumulative_cost_usd += cost
-            await registry.aclose()
+            await close_resource_safely(registry, "tool registry", logger)
 
     async def auto_ground_workspace(self, root_dir: str | Path = ".") -> str | None:
         """Inspect git repository state and inject workspace context into system instructions."""

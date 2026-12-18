@@ -371,3 +371,166 @@ async def test_tui_ctrl_c_cancels_only_own_task_loop_when_overlapping(
         else:
             await asyncio.gather(tui_task, return_exceptions=True)
         await session.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["normal", "exception", "cancel"])
+async def test_session_run_loop_cleanup_error_does_not_mask_primary_outcome(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    outcome: str,
+) -> None:
+    """Cleanup failure in registry.aclose() must be logged and never mask primary outcome."""
+    import logging
+
+    import agentcli.session as session_mod
+
+    close_attempts = 0
+
+    class FailingRegistry:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def load_plugin_file(self, path: str) -> None:
+            pass
+
+        async def aclose(self) -> None:
+            nonlocal close_attempts
+            close_attempts += 1
+            raise RuntimeError("close boom")
+
+    started = asyncio.Event()
+
+    class FakeLoop:
+        cumulative_cost_usd = 0.0
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        async def run(self) -> AsyncIterator[LoopEvent]:
+            yield PlanEvent(iteration=1, plan=[], is_replan=False)
+            if outcome == "exception":
+                raise ValueError("primary")
+            if outcome == "cancel":
+                started.set()
+                await asyncio.Event().wait()
+            yield FinishEvent(iteration=1, summary="done")
+
+    monkeypatch.setattr(session_mod, "ToolRegistry", FailingRegistry)
+    monkeypatch.setattr(session_mod, "AgentLoop", FakeLoop)
+
+    session = AgentSession(config=Config())
+    session.mcp_manager = MagicMock()
+    session.mcp_manager.register_tools = MagicMock()
+    session.mcp_manager.aclose = AsyncMock()
+
+    try:
+        with caplog.at_level(logging.WARNING, logger="agentcli.session"):
+            if outcome == "normal":
+                events = [e async for e in session.run_loop("test goal")]
+                assert any(isinstance(e, FinishEvent) for e in events)
+            elif outcome == "exception":
+                with pytest.raises(ValueError, match="primary"):
+                    async for _ in session.run_loop("test goal"):
+                        pass
+            else:
+                async def _consume() -> None:
+                    async for _ in session.run_loop("test goal"):
+                        pass
+
+                task = asyncio.create_task(_consume())
+                await asyncio.wait_for(started.wait(), timeout=2.0)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+
+        assert close_attempts == 1
+        assert any("tool registry" in rec.message for rec in caplog.records)
+    finally:
+        await session.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["normal", "error", "interrupt"])
+async def test_cli_run_goal_cleanup_error_does_not_mask_exit_code(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    outcome: str,
+) -> None:
+    """Cleanup failures in cli.run_goal() must be logged, still close session, and preserve ExitCode."""
+    import logging
+
+    import agentcli.agent.loop as loop_mod
+    import agentcli.agent.registry as reg_mod
+    import agentcli.cli as cli_mod
+
+    registry_attempts = 0
+    session_attempts = 0
+
+    class FailingSession:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            self.mcp_manager = MagicMock()
+            self.mcp_manager.register_tools = MagicMock()
+
+        async def initialize_mcp(self) -> None:
+            pass
+
+        async def auto_ground_workspace(self) -> str | None:
+            return None
+
+        async def aclose(self) -> None:
+            nonlocal session_attempts
+            session_attempts += 1
+            raise RuntimeError("session close boom")
+
+    class FailingRegistry:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def load_plugin_file(self, path: str) -> None:
+            pass
+
+        async def aclose(self) -> None:
+            nonlocal registry_attempts
+            registry_attempts += 1
+            raise RuntimeError("registry close boom")
+
+    class FakeLoop:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        async def run(self) -> AsyncIterator[LoopEvent]:
+            if outcome == "error":
+                raise RuntimeError("goal failed")
+            if outcome == "interrupt":
+                raise KeyboardInterrupt
+            yield FinishEvent(iteration=1, summary="done")
+
+    monkeypatch.setattr(cli_mod, "AgentSession", FailingSession)
+    monkeypatch.setattr(reg_mod, "ToolRegistry", FailingRegistry)
+    monkeypatch.setattr(loop_mod, "AgentLoop", FakeLoop)
+
+    cfg = Config()
+    cfg.routing.enabled = False
+    args = argparse.Namespace(
+        goal="build something",
+        file=[],
+        model=None,
+        max_iterations=2,
+        max_cost=None,
+        no_rich=True,
+    )
+    with caplog.at_level(logging.WARNING, logger="agentcli.cli"):
+        code = await cli_mod.run_goal(args, cfg)
+
+    if outcome == "normal":
+        assert code == cli_mod.ExitCode.SUCCESS
+    elif outcome == "interrupt":
+        assert code == cli_mod.ExitCode.USER_INTERRUPT
+    else:
+        assert code == cli_mod.ExitCode.GENERAL_ERROR
+
+    assert registry_attempts == 1
+    assert session_attempts == 1
+    assert any("tool registry" in rec.message for rec in caplog.records)
+    assert any("session" in rec.message for rec in caplog.records)
