@@ -28,11 +28,13 @@ from agentcli.agent.checkpoints import fingerprint
 from agentcli.policy import PolicyDenied, RunPolicy
 from agentcli.subagents import file_ops as fops_module
 
+# Active helper identity includes #92's fixed read-only catalog and Git resolution operations.
+# Keep literal LF/CRLF values so parent and child remain bound to the reviewed source.
 CANDIDATE_WORKER_CANONICAL_LF_SHA256 = (
-    "b18aa1235c50aafef2871949da7ee8cf282022015e7c98f6d4d7f0f093152b58"
+    "0bc5a2f86986b12b2cf98761e4a6cb9dc6670825e27a110c48810dab9226e6e2"
 )
 CANDIDATE_WORKER_WINDOWS_CRLF_SHA256 = (
-    "870a60faffd728512b6402affd3e20ea11a0002d8702f2bc2f96b0cb6cd28350"
+    "ca285ec92c92641e252aa329888ddbb34e4231066df64e89823641b89447653b"
 )
 
 

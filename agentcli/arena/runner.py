@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import shutil
 import tempfile
@@ -10,13 +11,17 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
+from agentcli.agent._invocation import invocation_lifecycle_enabled
 from agentcli.agent.events import LoopErrorEvent, PlanEvent, StepStartEvent
 from agentcli.agent.loop import AgentLoop
+from agentcli.agent.outcome import close_resource_safely, closing_loop_stream
 from agentcli.agent.protocols import PlannerProtocol
 from agentcli.agent.registry import ToolRegistry
 from agentcli.arena.evaluator import TaskEvaluator, TaskResult
 from agentcli.arena.task import BenchmarkTask
 from agentcli.config import Config
+
+logger = logging.getLogger(__name__)
 
 
 class BenchmarkRunner:
@@ -46,30 +51,44 @@ class BenchmarkRunner:
         cost = 0.0
         err: str | None = None
 
+        lifecycle_enabled = invocation_lifecycle_enabled()
         try:
             os.chdir(str(temp_dir))
-            loop = AgentLoop(
-                goal=task.prompt,
-                registry=self.registry or ToolRegistry(),
-                planner=self.planner,
-                max_iterations=task.max_iterations,
-                config=self.config,
-                plan_model=self.model,
-            )
+            owns_registry = self.registry is None
 
             async def _drive() -> None:
                 nonlocal turns, tools, cost, err
+                registry: ToolRegistry | None = None
+                loop: AgentLoop | None = None
                 try:
-                    async for ev in loop.run():
-                        if isinstance(ev, StepStartEvent):
-                            tools += 1
-                        elif isinstance(ev, PlanEvent):
-                            turns += 1
-                        elif isinstance(ev, LoopErrorEvent):
-                            err = ev.error
+                    registry = self.registry if self.registry is not None else ToolRegistry()
+                    loop = AgentLoop(
+                        goal=task.prompt,
+                        registry=registry,
+                        planner=self.planner,
+                        max_iterations=task.max_iterations,
+                        config=self.config,
+                        plan_model=self.model,
+                    )
+                    loop._lifecycle_enabled = lifecycle_enabled
+                    async with closing_loop_stream(loop.run()) as events:
+                        async for ev in events:
+                            if isinstance(ev, StepStartEvent):
+                                tools += 1
+                            elif isinstance(ev, PlanEvent):
+                                turns += 1
+                            elif isinstance(ev, LoopErrorEvent):
+                                err = ev.error
                     cost = loop.cumulative_cost_usd
                 except Exception as loop_e:  # noqa: BLE001
                     err = str(loop_e)
+                finally:
+                    if lifecycle_enabled:
+                        try:
+                            await close_resource_safely(loop, "benchmark loop", logger)
+                        finally:
+                            if owns_registry:
+                                await close_resource_safely(registry, "benchmark registry", logger)
 
             # Check if there is already a running event loop (e.g. in async test)
             try:

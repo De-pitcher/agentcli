@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
+from .agent._invocation import invocation_lifecycle_enabled
 from .agent.events import (
     FinishEvent,
     LoopErrorEvent,
@@ -19,6 +20,7 @@ from .agent.events import (
     StepStartEvent,
 )
 from .agent.loop import LoopIterationLimitError
+from .agent.outcome import UNVERIFIED_COMPLETION, close_resource_safely, closing_loop_stream
 from .config import Config, ConfigError, init_config, load_config
 from .exit_codes import ExitCode
 from .files import FileReadError, expand_file_references, load_agents_md
@@ -1051,17 +1053,26 @@ async def run_chat(args: argparse.Namespace, config: Config) -> int:
 
                         if manifest.execution_mode == "loop" or session.should_use_loop(rendered):
                             await session.async_add_user_message(rendered)
-                            loop_summary = None
+                            loop_summary = UNVERIFIED_COMPLETION
                             try:
                                 with renderer.status_spinner(f"Running skill {manifest.name}..."):
-                                    async for event in session.run_loop(rendered):
-                                        renderer.render_loop_event(event, verbose=verbose)
-                                        if isinstance(event, FinishEvent):
-                                            loop_summary = event.summary
-                                            if getattr(event, "output", None):
-                                                loop_summary = f"{event.summary}\n\n{event.output}"
-                                        elif isinstance(event, LoopErrorEvent):
-                                            loop_summary = f"[loop error] {event.error}"
+                                    async with closing_loop_stream(
+                                        session.run_loop(rendered)
+                                    ) as events:
+                                        async for event in events:
+                                            renderer.render_loop_event(event, verbose=verbose)
+                                            if isinstance(event, FinishEvent):
+                                                loop_summary = event.summary
+                                                if getattr(event, "output", None):
+                                                    loop_summary = (
+                                                        f"{event.summary}\n\n{event.output}"
+                                                    )
+                                                break
+                                            elif isinstance(event, LoopErrorEvent):
+                                                loop_summary = f"[loop error] {event.error}"
+                                                break
+                                        else:
+                                            safe_print(UNVERIFIED_COMPLETION)
                                 await session.async_add_assistant_message(
                                     f"[Skill: {manifest.name}]\n{loop_summary or '(completed)'}"
                                 )
@@ -1258,17 +1269,22 @@ async def run_chat(args: argparse.Namespace, config: Config) -> int:
                     print("Usage: /goal <task description>")
                     continue
                 goal_text = parts[1].strip()
-                loop_summary = None
+                loop_summary = UNVERIFIED_COMPLETION
                 try:
                     with renderer.status_spinner("Running autonomous goal loop..."):
-                        async for event in session.run_loop(goal_text):
-                            renderer.render_loop_event(event, verbose=verbose)
-                            if isinstance(event, FinishEvent):
-                                loop_summary = event.summary
-                                if getattr(event, "output", None):
-                                    loop_summary = f"{event.summary}\n\n{event.output}"
-                            elif isinstance(event, LoopErrorEvent):
-                                loop_summary = f"[loop error] {event.error}"
+                        async with closing_loop_stream(session.run_loop(goal_text)) as events:
+                            async for event in events:
+                                renderer.render_loop_event(event, verbose=verbose)
+                                if isinstance(event, FinishEvent):
+                                    loop_summary = event.summary
+                                    if getattr(event, "output", None):
+                                        loop_summary = f"{event.summary}\n\n{event.output}"
+                                    break
+                                elif isinstance(event, LoopErrorEvent):
+                                    loop_summary = f"[loop error] {event.error}"
+                                    break
+                            else:
+                                safe_print(UNVERIFIED_COMPLETION)
                     await session.async_add_assistant_message(
                         f"[Autonomous Goal: {goal_text}]\n{loop_summary or '(completed)'}"
                     )
@@ -1291,18 +1307,23 @@ async def run_chat(args: argparse.Namespace, config: Config) -> int:
                     safe_print(
                         "[agent-loop] Multi-step task detected -- running Plan->Act->Reflect loop"
                     )
-                loop_summary = None
+                loop_summary = UNVERIFIED_COMPLETION
                 try:
                     with renderer.status_spinner("Thinking and planning steps..."):
-                        async for event in session.run_loop(expanded):
-                            renderer.render_loop_event(event, verbose=verbose)
-                            if isinstance(event, FinishEvent):
-                                if getattr(event, "output", None):
-                                    loop_summary = f"{event.summary}\n\n{event.output}"
-                                else:
-                                    loop_summary = event.summary
-                            elif isinstance(event, LoopErrorEvent):
-                                loop_summary = f"[loop error] {event.error}"
+                        async with closing_loop_stream(session.run_loop(expanded)) as events:
+                            async for event in events:
+                                renderer.render_loop_event(event, verbose=verbose)
+                                if isinstance(event, FinishEvent):
+                                    if getattr(event, "output", None):
+                                        loop_summary = f"{event.summary}\n\n{event.output}"
+                                    else:
+                                        loop_summary = event.summary
+                                    break
+                                elif isinstance(event, LoopErrorEvent):
+                                    loop_summary = f"[loop error] {event.error}"
+                                    break
+                            else:
+                                safe_print(UNVERIFIED_COMPLETION)
                     await session.async_add_assistant_message(loop_summary or "(loop completed)")
                 except LoopIterationLimitError as exc:
                     print(f"\n[agent-loop] Iteration limit reached: {exc}")
@@ -1468,102 +1489,120 @@ async def run_goal(args: argparse.Namespace, config: Config) -> int:
             return ExitCode.GENERAL_ERROR
 
     # 3. Auto-ground workspace git status if in a git repo
+    lifecycle_enabled = invocation_lifecycle_enabled()
     session = AgentSession(config=config)
+    registry: Any = None
+    loop: Any = None
     try:
-        await session.initialize_mcp()
-        git_summary = await session.auto_ground_workspace()
-        if git_summary:
-            initial_context_parts.append(f"Workspace Context: {git_summary}")
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("Workspace grounding or MCP init skipped: %s", exc)
+        try:
+            await session.initialize_mcp()
+            git_summary = await session.auto_ground_workspace()
+            if git_summary:
+                initial_context_parts.append(f"Workspace Context: {git_summary}")
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Workspace grounding or MCP init skipped: %s", exc)
 
-    initial_context = "\n\n".join(initial_context_parts) if initial_context_parts else None
+        initial_context = "\n\n".join(initial_context_parts) if initial_context_parts else None
 
-    # 4. Build registry & load plugins
-    from .agent.loop import AgentLoop, LoopIterationLimitError
-    from .agent.registry import ToolRegistry
-    from .routing.router import Router
+        # 4. Build registry & load plugins
+        from .agent.loop import AgentLoop, LoopIterationLimitError
+        from .agent.registry import ToolRegistry
+        from .routing.router import Router
 
-    registry = ToolRegistry(config=config)
-    session.mcp_manager.register_tools(registry)
-    for p in config.app.plugins:
-        registry.load_plugin_file(p)
+        registry = ToolRegistry(config=config)
+        session.mcp_manager.register_tools(registry)
+        for p in config.app.plugins:
+            registry.load_plugin_file(p)
 
-    router: Router | None = None
-    if config.routing.enabled and not forced_model:
-        from .routing.registry import ModelRegistry
+        router: Router | None = None
+        if config.routing.enabled and not forced_model:
+            from .routing.registry import ModelRegistry
 
-        model_registry = ModelRegistry(config.routing)
-        router = Router(
-            model_registry,
-            config.routing.max_fallbacks,
-            budget_tier=config.routing.budget_tier,
+            model_registry = ModelRegistry(config.routing)
+            router = Router(
+                model_registry,
+                config.routing.max_fallbacks,
+                budget_tier=config.routing.budget_tier,
+            )
+
+        raw_max_iter = getattr(args, "max_iterations", None) or getattr(
+            config.agent_loop, "max_iterations", 5
+        )
+        max_iterations: int = int(raw_max_iter) if raw_max_iter is not None else 5
+        max_cost_usd = getattr(args, "max_cost", None) or getattr(
+            config.routing, "max_cost_usd", None
         )
 
-    raw_max_iter = getattr(args, "max_iterations", None) or getattr(
-        config.agent_loop, "max_iterations", 5
-    )
-    max_iterations: int = int(raw_max_iter) if raw_max_iter is not None else 5
-    max_cost_usd = getattr(args, "max_cost", None) or getattr(config.routing, "max_cost_usd", None)
-
-    if renderer.is_rich_enabled:
-        renderer.console.print(f"[bold cyan]🎯 Goal:[/bold cyan] [bold]{goal}[/bold]")
-        if forced_model:
-            renderer.console.print(
-                f"[dim]Model: {forced_model} | Max Iterations: {max_iterations}[/dim]\n"
-            )
-        else:
-            budget_label = config.routing.budget_tier.upper()
-            renderer.console.print(
-                f"[dim]Autonomous Router ({budget_label} budget) | Max Iterations: {max_iterations}[/dim]\n"
-            )
-    else:
-        print(f"Goal: {goal}")
-        print(f"Max iterations: {max_iterations}\n")
-
-    loop = AgentLoop(
-        goal=goal,
-        registry=registry,
-        router=router,
-        max_iterations=max_iterations,
-        plan_model=forced_model,
-        reflect_model=forced_model,
-        config=config,
-        initial_context=initial_context,
-        max_cost_usd=max_cost_usd,
-    )
-
-    try:
-        async for event in loop.run():
-            renderer.render_loop_event(event, verbose=True)
-            if isinstance(event, FinishEvent):
-                return ExitCode.SUCCESS
-            if isinstance(event, LoopErrorEvent):
-                logger.error("Loop failed: %s", event.error)
-                return ExitCode.GENERAL_ERROR
-    except LoopIterationLimitError as exc:
         if renderer.is_rich_enabled:
-            renderer.console.print(f"[bold red]❌ Limit Reached:[/bold red] {exc}")
+            renderer.console.print(f"[bold cyan]🎯 Goal:[/bold cyan] [bold]{goal}[/bold]")
+            if forced_model:
+                renderer.console.print(
+                    f"[dim]Model: {forced_model} | Max Iterations: {max_iterations}[/dim]\n"
+                )
+            else:
+                budget_label = config.routing.budget_tier.upper()
+                renderer.console.print(
+                    f"[dim]Autonomous Router ({budget_label} budget) | Max Iterations: {max_iterations}[/dim]\n"
+                )
         else:
-            print(f"[limit-reached] {exc}")
-        return ExitCode.GENERAL_ERROR
-    except RateLimitedError as exc:
-        logger.error("Rate limit encountered: %s", exc)
-        return ExitCode.GENERAL_ERROR
-    except OpenRouterError as exc:
-        logger.error("Model API error: %s", exc)
-        return ExitCode.GENERAL_ERROR
-    except KeyboardInterrupt:
-        if renderer.is_rich_enabled:
-            renderer.console.print("\n[yellow]⚠️ Interrupted by user[/yellow]")
-        else:
-            print("\n[interrupted]")
-        return ExitCode.USER_INTERRUPT
-    except Exception as exc:  # noqa: BLE001
-        logger.error("Execution failed: %s", exc)
-        return ExitCode.GENERAL_ERROR
+            print(f"Goal: {goal}")
+            print(f"Max iterations: {max_iterations}\n")
 
-    return ExitCode.SUCCESS
+        loop = AgentLoop(
+            goal=goal,
+            registry=registry,
+            router=router,
+            max_iterations=max_iterations,
+            plan_model=forced_model,
+            reflect_model=forced_model,
+            config=config,
+            initial_context=initial_context,
+            max_cost_usd=max_cost_usd,
+        )
+        loop._lifecycle_enabled = lifecycle_enabled
+
+        try:
+            async with closing_loop_stream(loop.run()) as events:
+                async for event in events:
+                    renderer.render_loop_event(event, verbose=True)
+                    if isinstance(event, FinishEvent):
+                        return ExitCode.SUCCESS
+                    if isinstance(event, LoopErrorEvent):
+                        logger.error("Loop failed: %s", event.error)
+                        return ExitCode.GENERAL_ERROR
+        except LoopIterationLimitError as exc:
+            if renderer.is_rich_enabled:
+                renderer.console.print(f"[bold red]❌ Limit Reached:[/bold red] {exc}")
+            else:
+                print(f"[limit-reached] {exc}")
+            return ExitCode.GENERAL_ERROR
+        except RateLimitedError as exc:
+            logger.error("Rate limit encountered: %s", exc)
+            return ExitCode.GENERAL_ERROR
+        except OpenRouterError as exc:
+            logger.error("Model API error: %s", exc)
+            return ExitCode.GENERAL_ERROR
+        except KeyboardInterrupt:
+            if renderer.is_rich_enabled:
+                renderer.console.print("\n[yellow]⚠️ Interrupted by user[/yellow]")
+            else:
+                print("\n[interrupted]")
+            return ExitCode.USER_INTERRUPT
+        except Exception as exc:  # noqa: BLE001
+            logger.error("Execution failed: %s", exc)
+            return ExitCode.GENERAL_ERROR
+
+        logger.error(UNVERIFIED_COMPLETION)
+        return ExitCode.GENERAL_ERROR
+    finally:
+        if lifecycle_enabled:
+            try:
+                try:
+                    await close_resource_safely(loop, "agent loop", logger)
+                finally:
+                    await close_resource_safely(registry, "tool registry", logger)
+            finally:
+                await close_resource_safely(session, "session", logger)
 
 
 def _render_loop_event(event: object, *, verbose: bool) -> None:
@@ -1859,15 +1898,31 @@ async def run_mesh(args: argparse.Namespace, config: Config) -> int:
         )
         from .session import AgentSession
 
+        lifecycle_enabled = invocation_lifecycle_enabled()
         for ws_name in build_order:
             ws_obj = registry.get(ws_name)
             ws_path = ws_obj.resolved_path if ws_obj else Path.cwd()
             print(f"--- Running step for workspace: [{ws_name}] ({ws_path}) ---")
             session = AgentSession(config=config)
             scoped_task = f"In workspace '{ws_name}' ({ws_path}): {task_str}"
-            async for _event in session.run_loop(scoped_task):
-                pass
-            print(f"Completed workspace: [{ws_name}]\n")
+            completed = False
+            error = UNVERIFIED_COMPLETION
+            try:
+                async with closing_loop_stream(session.run_loop(scoped_task)) as events:
+                    async for event in events:
+                        if isinstance(event, FinishEvent):
+                            completed = True
+                            break
+                        if isinstance(event, LoopErrorEvent):
+                            error = f"[loop error] {event.error}"
+                            break
+                if not completed:
+                    print(f"Workspace [{ws_name}]: {error}")
+                    return ExitCode.GENERAL_ERROR
+                print(f"Completed workspace: [{ws_name}]\n")
+            finally:
+                if lifecycle_enabled:
+                    await close_resource_safely(session, "mesh session", logger)
 
         return ExitCode.SUCCESS
 

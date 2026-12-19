@@ -367,11 +367,12 @@ async def test_cli_mesh_search_and_run_subcommands(capsys):
             patch("agentcli.session.AgentSession.run_loop") as mock_run,
         ):
 
-            async def _empty_async_gen(*_args, **_kwargs):
-                if False:
-                    yield None
+            async def _completed_async_gen(*_args, **_kwargs):
+                from agentcli.agent.events import FinishEvent
 
-            mock_run.return_value = _empty_async_gen()
+                yield FinishEvent(summary="Workspace check completed")
+
+            mock_run.return_value = _completed_async_gen()
             code_run = await run_mesh(args_run, config)
             assert code_run == 0
             captured_run = capsys.readouterr().out

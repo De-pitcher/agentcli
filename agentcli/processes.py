@@ -105,6 +105,16 @@ class ProcessTree:
             self.handle = job
             self.kernel = kernel
 
+    def _close_checked(self) -> None:
+        """Retain Windows ownership unless native handle closure succeeds."""
+        if sys.platform == "win32":
+            if self.handle:
+                if not self.kernel.CloseHandle(self.handle):
+                    raise OSError("Cannot confirm process tree closure")
+                self.handle = None
+        else:
+            self.close()
+
     def close(self) -> None:
         if sys.platform == "win32":
             if self.handle:

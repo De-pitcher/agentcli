@@ -61,6 +61,13 @@ class PlannerAgent(SubAgent):
             self._client = OpenRouterClient(config.openrouter)
         return self._client
 
+    async def aclose(self) -> None:
+        """Close the planner's lazily created HTTP client if owned."""
+        client = self._client
+        self._client = None
+        if client is not None:
+            await client.aclose()
+
     def _set_config(self, config: Config) -> None:
         """Set the config for LLM-based planning."""
         self._config = config

@@ -5,9 +5,12 @@ from __future__ import annotations
 import datetime
 import json
 import logging
+import os
 import re
 import shutil
+import stat
 import subprocess
+import tempfile
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -24,9 +27,7 @@ class WorktreeMetadata:
     branch: str
     path: str
     base_ref: str = "HEAD"
-    created_at: str = field(
-        default_factory=lambda: datetime.datetime.now(datetime.UTC).isoformat()
-    )
+    created_at: str = field(default_factory=lambda: datetime.datetime.now(datetime.UTC).isoformat())
     status: str = "active"  # "active", "merged", "discarded", "locked"
     commit_sha: str = ""
 
@@ -60,15 +61,21 @@ class WorktreeManager:
         args: list[str],
         cwd: Path | None = None,
         check: bool = False,
+        timeout: float | None = None,
+        lossless: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         """Execute a git command safely."""
         target_cwd = cwd or self.repo_root
-        return subprocess.run(
+        result = subprocess.run(
             ["git", *args],
             cwd=str(target_cwd),
             capture_output=True,
-            text=True,
+            text=not lossless,
             check=check,
+            timeout=timeout,
+        )
+        return subprocess.CompletedProcess(
+            result.args, result.returncode, os.fsdecode(result.stdout), os.fsdecode(result.stderr)
         )
 
     def is_git_repo(self) -> bool:
@@ -320,7 +327,9 @@ class WorktreeManager:
                         "target_branch": target,
                     }
         else:
-            merge_res = self._run_git(["merge", wt.branch, "--no-ff", "-m", f"Merge sandbox {wt.branch}"])
+            merge_res = self._run_git(
+                ["merge", wt.branch, "--no-ff", "-m", f"Merge sandbox {wt.branch}"]
+            )
             if merge_res.returncode == 0:
                 wt.status = "merged"
                 catalog = self._load_meta()
@@ -339,48 +348,210 @@ class WorktreeManager:
             "error": f"Merge failed: {merge_res.stderr.strip() or merge_res.stdout.strip()}",
         }
 
+    @staticmethod
+    def _unredirected_path(path: Path, *, regular_file: bool = False) -> Path:
+        """Resolve an existing path only after rejecting static links and junctions."""
+        if not path.is_absolute():
+            raise ValueError("An absolute managed path is required")
+        for component in (path, *path.parents):
+            info = component.lstat()
+            if component == path and regular_file and not stat.S_ISREG(info.st_mode):
+                raise ValueError("A regular catalog file is required")
+            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & getattr(
+                stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400
+            ):
+                raise ValueError("Redirected managed paths are unsupported")
+        return path.resolve(strict=True)
+
+    def _read_removal_catalog(self) -> bytes:
+        """Reject static special files before opening the catalog or reading it again."""
+        self._unredirected_path(self._meta_file.absolute(), regular_file=True)
+        return self._meta_file.read_bytes()
+
+    @staticmethod
+    def _unique_catalog_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        """Keep duplicate JSON keys from hiding a second ownership claim."""
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("Duplicate catalog keys")
+            result[key] = value
+        return result
+
+    def _removal_target(self, catalog: dict[str, Any], branch_or_id: str) -> tuple[str, Path, str]:
+        """Bind one catalog identity to an unlocked, managed live Git worktree."""
+        identifier = branch_or_id.strip().lower()
+        candidates: list[tuple[str, Path]] = []
+        claimed_paths: set[Path] = set()
+        identities: set[str] = set()
+        base = self._unredirected_path(self.worktree_base_dir.absolute())
+        for branch, item in catalog.items():
+            if not isinstance(item, dict):
+                raise TypeError("Malformed worktree catalog record")
+            item_branch = item.get("branch", branch)
+            item_id = item.get("id", branch)
+            raw_path = item.get("path")
+            if (
+                not isinstance(item_branch, str)
+                or item_branch != branch
+                or not isinstance(item_id, str)
+                or not item_id
+                or not isinstance(raw_path, str)
+                or not raw_path
+                or not Path(raw_path).is_absolute()
+            ):
+                raise ValueError("Malformed worktree catalog identity")
+            path = Path(raw_path).resolve()
+            if path in claimed_paths:
+                raise ValueError("Duplicate worktree path")
+            claimed_paths.add(path)
+            names = {branch.lower(), item_id.lower()}
+            if identities.intersection(names):
+                raise ValueError("Ambiguous worktree identity")
+            identities.update(names)
+            if identifier and identifier in names:
+                if item.get("status") == "locked":
+                    raise ValueError("Worktree catalog record is locked")
+                candidate = self._unredirected_path(Path(raw_path))
+                if (
+                    candidate.parent != base
+                    or candidate == self.repo_root
+                    or candidate == base
+                    or not candidate.is_dir()
+                ):
+                    raise ValueError("Worktree is outside managed storage")
+                candidates.append((branch, candidate))
+        if len(candidates) != 1:
+            raise ValueError("Worktree identity not found or ambiguous")
+        branch, path = candidates[0]
+
+        result = self._run_git(
+            ["worktree", "list", "--porcelain", "-z"], timeout=30.0, lossless=True
+        )
+        if result.returncode != 0 or not result.stdout.endswith("\0\0"):
+            raise ValueError("Live Git worktree identity unavailable")
+        rows: list[dict[str, str]] = []
+        for block in result.stdout[:-2].split("\0\0"):
+            row: dict[str, str] = {}
+            for field_text in block.split("\0"):
+                key, _, value = field_text.partition(" ")
+                if not key or key in row:
+                    raise ValueError("Ambiguous live Git worktree record")
+                row[key] = value
+            if not row.get("worktree") or not Path(row["worktree"]).is_absolute():
+                raise ValueError("Malformed live Git worktree path")
+            rows.append(row)
+        live = [row for row in rows if Path(row.get("worktree", "")).resolve() == path]
+        if (
+            len(live) != 1
+            or Path(rows[0].get("worktree", "")).resolve() == path
+            or live[0].get("branch") != f"refs/heads/{branch}"
+            or not live[0].get("HEAD")
+            or any(key in live[0] for key in ("locked", "detached", "bare", "prunable"))
+            or sum(row.get("branch") == f"refs/heads/{branch}" for row in rows) != 1
+        ):
+            raise ValueError("Live Git worktree identity does not match")
+        return branch, path, live[0]["HEAD"]
+
+    def _replace_removal_catalog(self, catalog: dict[str, Any], original: bytes) -> None:
+        """Replace a catalog atomically while retaining it on detected conflicts."""
+        temporary: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=self._meta_file.parent,
+                prefix=".worktrees-",
+                suffix=".tmp",
+                delete=False,
+            ) as handle:
+                temporary = Path(handle.name)
+                handle.write(json.dumps(catalog, indent=2).encode("utf-8"))
+                handle.flush()
+                os.fsync(handle.fileno())
+            if self._read_removal_catalog() != original:
+                raise ValueError("Worktree catalog changed during removal")
+            os.replace(temporary, self._meta_file)
+            temporary = None
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+
     def remove_worktree(
         self,
         branch_or_id: str,
         force: bool = True,
         delete_branch: bool = False,
     ) -> bool:
-        """Remove a git worktree and optionally delete the branch."""
-        wt = self.get_worktree(branch_or_id)
-        if not wt:
-            return False
-
-        wt_path = Path(wt.path)
-
-        # 1. Remove via git worktree remove
-        cmd = ["worktree", "remove", str(wt_path)]
-        if force:
-            cmd.append("--force")
-
-        self._run_git(cmd)
-
-        # 2. If path still exists, manually clean up directory
-        if wt_path.exists():
+        """Remove one verified worktree; retain recovery metadata on any partial failure."""
+        worktree_removed = False
+        removal_started = False
+        branch_deleted = False
+        branch_started = False
+        try:
+            original = self._read_removal_catalog()
+            catalog = json.loads(original, object_pairs_hook=self._unique_catalog_object)
+            if not isinstance(catalog, dict):
+                raise TypeError("Malformed worktree catalog")
+            branch, path, head = self._removal_target(catalog, branch_or_id)
+            if self._read_removal_catalog() != original:
+                raise ValueError("Worktree catalog changed before removal")
+            cmd = ["worktree", "remove", str(path)]
+            if force:
+                cmd.append("--force")
+            removal_started = True
+            result = self._run_git(cmd, timeout=30.0)
+            if result.returncode != 0:
+                logger.warning(
+                    "Worktree removal outcome unconfirmed; catalog retained for recovery"
+                )
+                return False
+            # Only a missing path confirms disappearance; access errors stay uncertain.
             try:
-                shutil.rmtree(wt_path, ignore_errors=True)
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("Manual cleanup error for %s: %s", wt_path, exc)
-
-        # 3. Clean git worktree metadata
-        self._run_git(["worktree", "prune"])
-
-        # 4. Delete branch if requested
-        if delete_branch:
-            del_flag = "-D" if force else "-d"
-            self._run_git(["branch", del_flag, wt.branch])
-
-        # 5. Update metadata catalog
-        catalog = self._load_meta()
-        if wt.branch in catalog:
-            del catalog[wt.branch]
-            self._save_meta(catalog)
-
-        return True
+                path.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                logger.warning("Worktree path remains after Git removal; catalog retained")
+                return False
+            worktree_removed = True
+            if self._read_removal_catalog() != original:
+                raise ValueError("Worktree catalog changed after removal")
+            if delete_branch:
+                ref = self._run_git(["rev-parse", "--verify", f"refs/heads/{branch}"], timeout=30.0)
+                if ref.returncode != 0 or ref.stdout.strip() != head:
+                    raise ValueError("Worktree branch identity changed after removal")
+                branch_started = True
+                result = self._run_git(
+                    ["branch", "-D" if force else "-d", "--", branch], timeout=30.0
+                )
+                if result.returncode != 0:
+                    logger.warning(
+                        "Worktree removed; branch deletion outcome unconfirmed; catalog retained for recovery"
+                    )
+                    return False
+                branch_deleted = True
+            del catalog[branch]
+            self._replace_removal_catalog(catalog, original)
+            return True
+        except (OSError, TypeError, ValueError, RuntimeError, subprocess.SubprocessError):
+            if worktree_removed:
+                if branch_deleted:
+                    completed = "Worktree removed and branch deleted"
+                elif branch_started:
+                    completed = "Worktree removed; branch deletion outcome unconfirmed"
+                elif delete_branch:
+                    completed = "Worktree removed; branch deletion not attempted"
+                else:
+                    completed = "Worktree removed; branch deletion not requested"
+                logger.warning("%s; cleanup incomplete; catalog retained for recovery", completed)
+            else:
+                completed = (
+                    "Worktree removal outcome unconfirmed"
+                    if removal_started
+                    else "Worktree removal not attempted"
+                )
+                logger.warning("%s; catalog retained for recovery", completed)
+            return False
 
     def prune_all(self) -> int:
         """Prune all orphan worktrees and clean up catalog."""

@@ -25,13 +25,22 @@ import logging
 import re
 import time
 import uuid
-from collections.abc import AsyncIterator
-from typing import Any
+from collections.abc import AsyncGenerator
+from contextlib import aclosing
+from functools import partial
+from typing import Any, cast
 
 from ..openrouter_client import OpenRouterError, RateLimitedError
 from ..routing.router import Router
 from ..subagents.base import SubAgentResult, SubAgentTask, SubAgentType
 from ..subagents.planner import PlannerAgent
+from ._invocation import (
+    InvocationLifecycle,
+    invocation_lifecycle_enabled,
+    invocation_lifecycle_override,
+)
+from ._launch import LaunchScope, invocation_launch
+from .attempts import AttemptLedger
 from .drift_detector import DriftSeverity, PlanDriftDetector
 from .events import (
     AutoHealingRollbackEvent,
@@ -45,13 +54,14 @@ from .events import (
     StepStartEvent,
     StrategyRecoveryEvent,
 )
+from .evidence import CompletionTracker, DispatchCapture, active_capture
+from .outcome import close_resource_safely
 from .protocols import ExecutorProtocol, PlannerProtocol, ReflectorProtocol
 from .reflector import DefaultReflector, LLMReflector, ReflectDecision, ReflectOutcome
 from .registry import ToolRegistry
 from .rollback import AutoHealingManager
 
 logger = logging.getLogger(__name__)
-
 
 
 class LoopIterationLimitError(Exception):
@@ -97,21 +107,36 @@ class AgentLoop:
             self.goal = expand_file_references(goal) if "@" in goal else goal
         except Exception:  # noqa: BLE001
             self.goal = goal
+        self._owns_registry = registry is None
         self.registry: ExecutorProtocol = registry if registry is not None else ToolRegistry()
+        self._owned_registry: ExecutorProtocol | None = (
+            self.registry if self._owns_registry else None
+        )
+        self._owns_planner = planner is None
         self.planner: PlannerProtocol = planner if planner is not None else PlannerAgent()
+        self._owned_planner: PlannerProtocol | None = self.planner if self._owns_planner else None
         self._config = config
+        self._owns_reflector = reflector is None
+        self._owned_reflector: object | None = None
         if reflector is not None:
             self.reflector: ReflectorProtocol = reflector
         elif config is not None:
+            client: Any | None = None
             try:
                 from ..openrouter_client import OpenRouterClient
 
                 client = OpenRouterClient(config.openrouter)
-                self.reflector = LLMReflector(client=client, model=reflect_model, config=config)
+                self.reflector = LLMReflector(
+                    client=client, model=reflect_model, config=config, owns_client=True
+                )
             except Exception:  # noqa: BLE001
                 self.reflector = DefaultReflector()
+                self._owned_reflector = client if client is not None else self.reflector
+            else:
+                self._owned_reflector = self.reflector
         else:
             self.reflector = DefaultReflector()
+            self._owned_reflector = self.reflector
 
         self.router = router
         self.max_iterations = max_iterations
@@ -122,12 +147,8 @@ class AgentLoop:
         self.max_cost_usd = max_cost_usd
         self.cumulative_cost_usd: float = 0.0
 
-        self.drift_detector = (
-            drift_detector if drift_detector is not None else PlanDriftDetector()
-        )
-        self.auto_healing = (
-            auto_healing if auto_healing is not None else AutoHealingManager()
-        )
+        self.drift_detector = drift_detector if drift_detector is not None else PlanDriftDetector()
+        self.auto_healing = auto_healing if auto_healing is not None else AutoHealingManager()
         self._recovery_guidance: str | None = None
 
         # If using default PlannerAgent, pass config for LLM-based planning
@@ -137,15 +158,43 @@ class AgentLoop:
         self._all_results: list[SubAgentResult] = []
         self._running_tasks: list[asyncio.Task[Any]] = []
         self._start_time: float | None = None
-
+        self._active_invocation = False
+        self._invocation_lifecycle: InvocationLifecycle | None = None
+        self._lifecycle_enabled: bool | None = None
 
     def cancel(self) -> None:
         """Explicitly cancel in-flight tasks in this loop run."""
+        if self._invocation_lifecycle is not None:
+            self._invocation_lifecycle.cancel()
+            return
         for task in list(self._running_tasks):
             if not task.done():
                 task.cancel()
 
-    async def run(self) -> AsyncIterator[LoopEvent]:
+    async def aclose(self) -> bool:
+        """Close only resources constructed and owned by this AgentLoop instance."""
+        reflector_ok = True
+        planner_ok = True
+        registry_ok = True
+        try:
+            try:
+                reflector = self._owned_reflector
+                self._owned_reflector = None
+                if reflector is not None:
+                    reflector_ok = await close_resource_safely(reflector, "loop reflector", logger)
+            finally:
+                planner = self._owned_planner
+                self._owned_planner = None
+                if planner is not None:
+                    planner_ok = await close_resource_safely(planner, "loop planner", logger)
+        finally:
+            registry = self._owned_registry
+            self._owned_registry = None
+            if registry is not None:
+                registry_ok = await close_resource_safely(registry, "loop registry", logger)
+        return reflector_ok and planner_ok and registry_ok
+
+    async def run(self) -> AsyncGenerator[LoopEvent, None]:
         """Drive the loop and yield LoopEvent objects.
 
         Usage::
@@ -154,16 +203,66 @@ class AgentLoop:
                 if isinstance(event, FinishEvent):
                     print("Done:", event.summary)
         """
-        async for event in self._run_impl():
-            yield event
+        if self._active_invocation:
+            yield LoopErrorEvent(
+                run_id=self.run_id,
+                error="Task completion is unverified: this loop already has an active invocation.",
+            )
+            return
+        self._active_invocation = True
+        try:
+            lifecycle_enabled = (
+                self._lifecycle_enabled
+                if self._lifecycle_enabled is not None
+                else invocation_lifecycle_enabled()
+            )
+            if lifecycle_enabled:
+                self._invocation_lifecycle = InvocationLifecycle(uuid.uuid4().hex)
+                if type(self.registry) is ToolRegistry:
+                    manager = self.registry.context.tasks
+                    factory = self.registry._factories.get("task_manager")
+                    if (
+                        manager is not None
+                        and self.registry._builtin_factories.get("task_manager") is factory
+                    ):
+                        self._invocation_lifecycle.launch_scope = LaunchScope(
+                            manager, self._invocation_lifecycle.owner_id
+                        )
+            async with aclosing(self._run_impl()) as events:
+                try:
+                    while True:
+                        if self._invocation_lifecycle is not None:
+                            self._invocation_lifecycle.check_cancelled()
+                        try:
+                            event = await anext(events)
+                        except StopAsyncIteration:
+                            break
+                        if self._invocation_lifecycle is not None:
+                            self._invocation_lifecycle.check_cancelled()
+                        yield event
+                except asyncio.CancelledError:
+                    if self._invocation_lifecycle is not None:
+                        self._invocation_lifecycle.cancel()
+                    raise
+        finally:
+            try:
+                if self._invocation_lifecycle is not None:
+                    await self._invocation_lifecycle.close_launches()
+            finally:
+                self._invocation_lifecycle = None
+                self._active_invocation = False
 
-    async def _run_impl(self) -> AsyncIterator[LoopEvent]:
+    async def _run_impl(self) -> AsyncGenerator[LoopEvent, None]:
         """Internal generator-based implementation."""
         current_plan: list[dict[str, Any]] = []
         needs_plan = True
         is_replan = False
         outcome: ReflectOutcome | None = None
         self._start_time = time.monotonic()
+        attempts = AttemptLedger()
+        completion = CompletionTracker()
+        lifecycle = self._invocation_lifecycle
+        owner_id = lifecycle.owner_id if lifecycle is not None else uuid.uuid4().hex
 
         try:
             for iteration in range(1, self.max_iterations + 1):
@@ -177,7 +276,12 @@ class AgentLoop:
                 # ── PLAN ────────────────────────────────────────────────
                 if needs_plan:
                     try:
-                        current_plan = await self._plan(current_plan if is_replan else None)
+                        if self._invocation_lifecycle is not None:
+                            current_plan = await self._invocation_lifecycle.run_stage(
+                                partial(self._plan, current_plan if is_replan else None)
+                            )
+                        else:
+                            current_plan = await self._plan(current_plan if is_replan else None)
                     except Exception as exc:  # noqa: BLE001
                         yield LoopErrorEvent(
                             iteration=iteration,
@@ -210,9 +314,7 @@ class AgentLoop:
                     # Auto-healing snapshot capture before mutation
                     step_snapshot_id = ""
                     path_to_snapshot = (
-                        payload.get("path")
-                        or payload.get("file")
-                        or payload.get("target")
+                        payload.get("path") or payload.get("file") or payload.get("target")
                     )
                     if path_to_snapshot and self.auto_healing.is_enabled:
                         step_snapshot_id = self.auto_healing.take_snapshot(
@@ -231,7 +333,14 @@ class AgentLoop:
                     )
 
                     t0 = time.monotonic()
-                    result = await self._execute_step(agent_type, payload, iteration)
+                    result = await self._execute_step(
+                        agent_type, payload, iteration, completion, owner_id, attempts
+                    )
+                    if attempts.refusal is not None:
+                        yield LoopErrorEvent(
+                            iteration=iteration, run_id=self.run_id, error=attempts.refusal
+                        )
+                        return
                     step_duration = time.monotonic() - t0
                     step_results.append(result)
                     self._all_results.append(result)
@@ -255,7 +364,6 @@ class AgentLoop:
                             self.auto_healing.rollback_to_snapshot(step_snapshot_id)
                     else:
                         self.auto_healing.reset_consecutive_failures()
-
 
                     # Accumulate estimated step cost if model specified
                     model_used = payload.get("model", "")
@@ -336,7 +444,6 @@ class AgentLoop:
                                 diagnostics=f"Score: {drift_report.drift_score}, Cycle: {drift_report.cycle_signature}",
                             )
 
-
                     if (
                         self.max_cost_usd is not None
                         and self.cumulative_cost_usd >= self.max_cost_usd
@@ -352,17 +459,58 @@ class AgentLoop:
                 outcome = None
                 if hasattr(self.reflector, "areflect"):
                     try:
-                        res = self.reflector.areflect(self.goal, current_plan, step_results)
-                        if inspect.isawaitable(res):
-                            outcome = await res
-                        elif isinstance(res, ReflectOutcome):
-                            outcome = res
+                        if self._invocation_lifecycle is not None:
+                            reflect_async = self.reflector.areflect
+
+                            async def reflect_owned(
+                                plan: list[dict[str, Any]] = current_plan,
+                                results: list[SubAgentResult] = step_results,
+                                callback: Any = reflect_async,
+                                lifecycle: InvocationLifecycle = self._invocation_lifecycle,
+                            ) -> ReflectOutcome | None:
+                                value = callback(
+                                    self.goal,
+                                    plan,
+                                    results,
+                                )
+                                if inspect.isawaitable(value):
+                                    return cast(
+                                        ReflectOutcome,
+                                        await lifecycle.await_value(value),
+                                    )
+                                return value if isinstance(value, ReflectOutcome) else None
+
+                            outcome = await self._invocation_lifecycle.run_stage(reflect_owned)
+                        else:
+                            res = self.reflector.areflect(self.goal, current_plan, step_results)
+                            if inspect.isawaitable(res):
+                                outcome = await res
+                            elif isinstance(res, ReflectOutcome):
+                                outcome = res
                     except Exception as exc:  # noqa: BLE001
                         logger.debug("Async reflector error, falling back to sync: %s", exc)
                         outcome = None
 
                 if outcome is None:
                     outcome = self.reflector.reflect(self.goal, current_plan, step_results)
+
+                if outcome.decision == ReflectDecision.FINISH:
+                    completion_error = completion.error()
+                    if completion_error is None and any(
+                        not result.success for result in step_results
+                    ):
+                        completion_error = "Task completion is unverified: a step did not succeed."
+                    if completion_error is not None:
+                        yield ReflectEvent(
+                            iteration=iteration,
+                            run_id=self.run_id,
+                            decision=ReflectDecision.FAIL.value,
+                            reason=completion_error,
+                        )
+                        yield LoopErrorEvent(
+                            iteration=iteration, run_id=self.run_id, error=completion_error
+                        )
+                        return
 
                 yield ReflectEvent(
                     iteration=iteration,
@@ -416,6 +564,7 @@ class AgentLoop:
             )
 
         finally:
+            attempts.close()
             await self._cancel_running_tasks()
 
     # ------------------------------------------------------------------
@@ -494,12 +643,15 @@ class AgentLoop:
         if context_parts:
             payload["context"] = "\n\n".join(context_parts)
 
-
         task = SubAgentTask(
             agent_type=SubAgentType.PLANNER,
             payload=payload,
         )
-        result = await self.planner.run(task)
+        planned = self.planner.run(task)
+        if self._invocation_lifecycle is not None:
+            result = await self._invocation_lifecycle.await_value(planned)
+        else:
+            result = await planned
         if not result.success:
             raise RuntimeError(result.error or "Planner returned failure with no error message.")
         output: dict[str, Any] = result.output or {}
@@ -511,6 +663,9 @@ class AgentLoop:
         agent_type: str,
         payload: dict[str, Any],
         iteration: int,
+        completion: CompletionTracker,
+        owner_id: str,
+        attempts: AttemptLedger,
     ) -> SubAgentResult:
         """Execute a single step via the Executor registry.
 
@@ -524,13 +679,95 @@ class AgentLoop:
                 payload["models"] = decision.models
 
         try:
-            coro = self.registry.execute(agent_type, payload)
+
+            async def dispatch() -> SubAgentResult:
+                from ..contracts import ToolSpec
+                from ..runtime import active_run_id
+                from .attempts import active_attempts
+                from .registry import ToolRegistry
+
+                attempt_token = active_attempts.set(attempts)
+                capture = DispatchCapture(owner_id)
+                capture_token = active_capture.set(capture)
+                owner_token = active_run_id.set(owner_id)
+                try:
+                    try:
+                        if not (
+                            isinstance(self.registry, ToolRegistry)
+                            and getattr(type(self.registry), "execute", None)
+                            is ToolRegistry.execute
+                        ):
+                            from ..tools_schema import TOOL_DEFINITIONS
+
+                            observations: Any = getattr(
+                                self.registry, "observation_tools", frozenset()
+                            )
+                            observation = (
+                                type(observations) is frozenset and agent_type in observations
+                            )
+                            attempts.admit(
+                                ToolSpec(
+                                    agent_type,
+                                    "",
+                                    {},
+                                    builtin=agent_type in TOOL_DEFINITIONS,
+                                    effect="observation" if observation else "unknown",
+                                ),
+                                payload,
+                                injected=True,
+                                trusted_builtin=False,
+                            )
+                        scope = (
+                            self._invocation_lifecycle.launch_scope
+                            if self._invocation_lifecycle
+                            else None
+                        )
+                        launch_token = invocation_launch.set(scope)
+                        lifecycle_token = invocation_lifecycle_override.set(
+                            self._invocation_lifecycle is not None
+                        )
+                        try:
+                            result = await self.registry.execute(agent_type, payload)
+                        finally:
+                            invocation_lifecycle_override.reset(lifecycle_token)
+                            invocation_launch.reset(launch_token)
+                    except Exception:
+                        failed = SubAgentResult(
+                            "loop-error", self._safe_subagent_type(agent_type), False
+                        )
+                        completion.observe(agent_type, payload, failed, capture)
+                        raise
+                    completion.observe(agent_type, payload, result, capture)
+                    return result
+                finally:
+                    active_attempts.reset(attempt_token)
+                    active_run_id.reset(owner_token)
+                    active_capture.reset(capture_token)
+
+            if self._invocation_lifecycle is not None:
+                self._invocation_lifecycle.check_cancelled()
+            coro = dispatch()
             task: asyncio.Task[SubAgentResult] = asyncio.ensure_future(coro)
-            self._running_tasks.append(task)
+            lifecycle = self._invocation_lifecycle
+            if lifecycle is not None:
+                lifecycle.register(task)
+            else:
+                self._running_tasks.append(task)
+            consumer = asyncio.current_task()
+            before = consumer.cancelling() if consumer is not None else 0
             try:
-                result = await task
+                try:
+                    result = await task
+                except Exception:
+                    if lifecycle is not None:
+                        lifecycle.check_completion(before)
+                    raise
+                if lifecycle is not None:
+                    lifecycle.check_completion(before)
             finally:
-                if task in self._running_tasks:
+                if lifecycle is not None:
+                    lifecycle.unregister(task)
+                elif task in self._running_tasks:
                     self._running_tasks.remove(task)
             return result
         except (OpenRouterError, RateLimitedError) as exc:
@@ -558,6 +795,9 @@ class AgentLoop:
 
     async def _cancel_running_tasks(self) -> None:
         """Cancel any in-flight asyncio tasks on loop exit."""
+        if self._invocation_lifecycle is not None:
+            await self._invocation_lifecycle.drain()
+            return
         for task in list(self._running_tasks):
             if not task.done():
                 task.cancel()
@@ -565,8 +805,8 @@ class AgentLoop:
                     await task
                 except asyncio.CancelledError:
                     pass  # Expected — task was successfully cancelled.
-                except BaseException as exc:  # noqa: BLE001
-                    logger.debug("Unexpected error cancelling loop task: %s", exc)
+                except BaseException:  # noqa: BLE001
+                    logger.debug("Unexpected error cancelling loop task")
         self._running_tasks.clear()
 
     @staticmethod

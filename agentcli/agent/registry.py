@@ -25,7 +25,10 @@ import re
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from ._launch import LaunchScope
 
 from ..contracts import ToolSpec, check_schema, validate
 from ..policy import active_policy
@@ -108,10 +111,16 @@ class ToolRegistry:
         self._tool_configs = tool_configs or {}
         self.context = context or RunContext(config=config)
         self._owns_context = context is None
+        self._owned_context: RunContext | None = self.context if context is None else None
         self._config = config
         self._factories: dict[str, _ToolFactory] = {}
         self.specs: dict[str, ToolSpec] = {}
         self._register_defaults()
+        self._builtin_factories = (
+            dict(self._factories)
+            if type(self)._register_defaults is ToolRegistry._register_defaults
+            else {}
+        )
 
     # ------------------------------------------------------------------
     # Public API
@@ -294,6 +303,9 @@ class ToolRegistry:
         )
         token = active_policy.set(self.context.policy)
         usage_token = active_ledger.set(self.context.ledger)
+        dispatched = False
+        admitted_scope: LaunchScope | None = None
+        admitted_records = 0
         try:
             async with asyncio.timeout(self.context.policy.timeout_seconds):
                 validate(payload, {"type": "object"})
@@ -301,9 +313,50 @@ class ToolRegistry:
                 task = replace(task, payload=payload)
                 validate(payload, self.specs[agent_type].schema)
                 await self.context.policy.aauthorize(agent_type, payload)
+                from .attempts import active_attempts
+
+                attempts = active_attempts.get()
+                if attempts is not None:
+                    attempts.admit(
+                        self.specs[agent_type],
+                        payload,
+                        self.context.policy.root,
+                        trusted_builtin=self._builtin_factories.get(agent_type) is factory,
+                        diagnostics_cwd=(self._tool_configs.get(agent_type) or {}).get(
+                            "working_dir"
+                        )
+                        if agent_type == "diagnostics_check"
+                        else None,
+                    )
                 agent = factory()
-                result: SubAgentResult = await agent.run(task)
-                from .evidence import annotate
+                dispatched = True
+                from ._launch import admitted_launch, invocation_launch
+
+                scope = invocation_launch.get()
+                authorized = (
+                    scope is not None
+                    and agent_type == SubAgentType.TASK_MANAGER.value
+                    and self._builtin_factories.get(agent_type) is factory
+                    and type(agent) is TaskManagerAgent
+                    and scope.manager is agent.task_manager
+                )
+                launch_token = admitted_launch.set(scope if authorized else None)
+                if authorized and scope is not None:
+                    admitted_scope = scope
+                    admitted_records = len(scope.records)
+                try:
+                    result: SubAgentResult = await agent.run(task)
+                finally:
+                    admitted_launch.reset(launch_token)
+                from .evidence import annotate, capture_execution
+
+                capture_execution(
+                    result,
+                    agent_type,
+                    self.specs[agent_type].operation(payload),
+                    payload,
+                    self.context.tasks,
+                )
 
                 annotate(
                     result,
@@ -314,21 +367,30 @@ class ToolRegistry:
                 )
                 return result
         except Exception as exc:  # noqa: BLE001
+            if isinstance(exc, TimeoutError) and admitted_scope is not None:
+                await admitted_scope.settle_from(admitted_records)
             logger.warning("ToolRegistry: tool '%s' raised unexpectedly: %s", agent_type, exc)
-            return SubAgentResult(
+            result = SubAgentResult(
                 task_id=task.id,
                 agent_type=self._safe_type(agent_type),
                 success=False,
                 error=str(exc),
             )
+            if not dispatched:
+                from .evidence import capture_rejection
+
+                capture_rejection(result)
+            return result
 
         finally:
             active_policy.reset(token)
             active_ledger.reset(usage_token)
 
     async def aclose(self) -> None:
-        if self._owns_context:
-            await self.context.aclose()
+        context = self._owned_context
+        self._owned_context = None
+        if context is not None:
+            await context.aclose()
 
     # ------------------------------------------------------------------
     # Private helpers
@@ -393,13 +455,7 @@ class ToolRegistry:
         self.register(
             SubAgentType.WORKTREE.value,
             lambda: WorktreeAgent(
-                manager=__import__(
-                    "agentcli.worktree.manager", fromlist=["WorktreeManager"]
-                ).WorktreeManager(
-                    repo_root=self.context.policy.root,
-                    policy=self.context.policy,
-                    defer_validation=True,
-                )
+                config={"policy": self.context.policy},
             ),
         )
 

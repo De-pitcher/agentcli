@@ -127,6 +127,17 @@ class RunPolicy:
         return self.path(cwd or self.root)
 
     def authorize(self, name: str, payload: dict[str, Any]) -> None:
+        if (
+            name == "workspace"
+            and isinstance(payload, dict)
+            and any(
+                isinstance(payload.get(key), str) and payload[key].lower() == "git_worktree"
+                for key in ("operation", "action")
+            )
+        ):
+            raise PolicyDenied(
+                "Governed workspace worktree operations are unavailable; use worktree list"
+            )
         if name == "task_manager" and self.max_output_bytes < 4096:
             raise PolicyDenied(
                 "Task control results require max_output_bytes >= 4096; no operation dispatched"
@@ -185,6 +196,11 @@ class RunPolicy:
             mutation = True
         if mutation and not self.allow_write:
             raise PolicyDenied("Mutation denied in read-only mode")
+        if name == "worktree":
+            from .worktree.inventory import authorize_inventory
+
+            authorize_inventory(payload)
+            return
         if payload.get("force") and not self.allow_discard:
             raise PolicyDenied("Force/discard capability is not granted")
         for key in ("path", "file", "target", "file_path", "filename", "working_dir", "cwd"):
@@ -233,6 +249,17 @@ class RunPolicy:
 
     async def aauthorize(self, name: str, payload: dict[str, Any]) -> None:
         from .io_boundary import filesystem_request, in_worker, query
+
+        if name == "worktree" or (
+            name == "workspace"
+            and isinstance(payload, dict)
+            and any(
+                isinstance(payload.get(key), str) and payload[key].lower() == "git_worktree"
+                for key in ("operation", "action")
+            )
+        ):
+            self.authorize(name, payload)
+            return
 
         # Pure capability/type checks need no OS boundary. Every path/command
         # branch that can touch the filesystem still runs inside an owned helper.

@@ -374,11 +374,14 @@ def test_policy_authorize_workspace_and_command_grants(
 
     read_only_policy = RunPolicy(root=tmp_path, allow_write=False, allow_execution=False)
 
-    # Workspace git_branch/git_worktree observation (action in {"list", "status", "diff"}) is allowed
+    # Branch observation remains available. Worktree requests use the list-only tool.
     read_only_policy.authorize("workspace", {"operation": "git_branch", "action": "list"})
-    read_only_policy.authorize("workspace", {"operation": "git_worktree", "action": "status"})
+    with pytest.raises(
+        PolicyDenied, match="Governed workspace worktree operations are unavailable"
+    ):
+        read_only_policy.authorize("workspace", {"operation": "git_worktree", "action": "status"})
 
-    # Workspace git_branch/git_worktree mutation (action="create" or default) denied under read_only
+    # Branch mutation remains denied under read_only.
     with pytest.raises(PolicyDenied, match="Mutation denied in read-only mode"):
         read_only_policy.authorize("workspace", {"operation": "git_branch", "action": "create"})
 

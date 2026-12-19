@@ -220,7 +220,14 @@ async def test_vector_index_search_and_caching():
             assert "similarity:" in formatted
 
 
+@pytest.fixture
+def isolated_vector_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Share a writable database within one test without using the user's cache."""
+    monkeypatch.setenv("AGENTCLI_VECTOR_DB", str(tmp_path / "vectors.db"))
+
+
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("isolated_vector_db")
 async def test_workspace_agent_semantic_search():
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
@@ -251,6 +258,7 @@ async def test_workspace_agent_semantic_search():
         assert "PaymentProcessor" in output["matches"][0]["content"]
 
 
+@pytest.mark.usefixtures("isolated_vector_db")
 def test_expand_semantic_references_token():
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)

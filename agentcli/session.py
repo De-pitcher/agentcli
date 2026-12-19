@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
 from collections.abc import AsyncIterator
@@ -7,10 +8,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .agent._invocation import invocation_lifecycle_enabled
 from .agent.checkpoints import CheckpointManager
 from .agent.drift_detector import PlanDriftDetector
 from .agent.events import LoopEvent
 from .agent.loop import AgentLoop, is_agentic_task
+from .agent.outcome import UNVERIFIED_COMPLETION, close_resource_safely, closing_loop_stream
 from .agent.registry import ToolRegistry
 from .agent.rollback import AutoHealingManager
 from .agent.tasks import TaskManager
@@ -33,7 +36,6 @@ from .skills.engine import SkillEngine
 from .worktree.manager import WorktreeManager
 
 logger = logging.getLogger(__name__)
-
 
 
 @dataclass
@@ -129,8 +131,6 @@ class AgentSession:
         self.worktree_manager: WorktreeManager = WorktreeManager()
         self.active_worktree_path: Path | None = None
 
-
-
         if config.routing.enabled:
             self.registry = ModelRegistry(config.routing)
             if not forced_model:
@@ -139,6 +139,8 @@ class AgentSession:
                     config.routing.max_fallbacks,
                     budget_tier=getattr(config.routing, "budget_tier", "low"),
                 )
+        self._active_loops: dict[object, tuple[asyncio.Task[Any] | None, AgentLoop]] = {}
+        self._manual_active_loop: AgentLoop | None = None
 
     async def initialize_mcp(self) -> None:
         """Initialize external MCP servers and discover tools."""
@@ -182,11 +184,42 @@ class AgentSession:
             self.memory_store = None
 
     async def aclose(self) -> None:
-        await self.client.aclose()
-        await self.mcp_manager.aclose()
+        primary_base_exc: BaseException | None = None
+        primary_exc: Exception | None = None
+
+        def _record_error(exc: BaseException) -> None:
+            nonlocal primary_base_exc, primary_exc
+            if isinstance(exc, Exception):
+                if primary_exc is None:
+                    primary_exc = exc
+            elif primary_base_exc is None:
+                primary_base_exc = exc
+
+        try:
+            await self.client.aclose()
+        except BaseException as exc:  # noqa: BLE001
+            _record_error(exc)
+
+        try:
+            await self.mcp_manager.aclose()
+        except BaseException as exc:  # noqa: BLE001
+            _record_error(exc)
+
         if hasattr(self, "task_manager") and self.task_manager is not None:
-            await self.task_manager.cleanup_all()
-        self.close()
+            try:
+                await self.task_manager.cleanup_all()
+            except BaseException as exc:  # noqa: BLE001
+                _record_error(exc)
+
+        try:
+            self.close()
+        except BaseException as exc:  # noqa: BLE001
+            _record_error(exc)
+
+        if primary_base_exc is not None:
+            raise primary_base_exc
+        if primary_exc is not None:
+            raise primary_exc
 
     def __del__(self) -> None:
         self.close()
@@ -215,7 +248,6 @@ class AgentSession:
             budget_ratio=self.config.memory.budget_ratio,
         )
         return self.compressor.compress(trimmed, max_context_tokens=target_window)
-
 
     def add_user_message(self, content: str, token_count: int | None = None) -> None:
         self.history.append(ChatMessage(role="user", content=content))
@@ -367,15 +399,18 @@ class AgentSession:
 
         if self.should_use_loop(expanded_text):
             finish_output = None
-            loop_summary = None
-            async for event in self.run_loop(expanded_text):
-                from .agent.events import FinishEvent, LoopErrorEvent
+            loop_summary = UNVERIFIED_COMPLETION
+            async with closing_loop_stream(self.run_loop(expanded_text)) as events:
+                async for event in events:
+                    from .agent.events import FinishEvent, LoopErrorEvent
 
-                if isinstance(event, FinishEvent):
-                    finish_output = getattr(event, "output", None)
-                    loop_summary = event.summary
-                elif isinstance(event, LoopErrorEvent):
-                    loop_summary = f"[loop error] {event.error}"
+                    if isinstance(event, FinishEvent):
+                        finish_output = getattr(event, "output", None)
+                        loop_summary = event.summary
+                        break
+                    elif isinstance(event, LoopErrorEvent):
+                        loop_summary = f"[loop error] {event.error}"
+                        break
 
             full_reply = finish_output if finish_output else (loop_summary or "(loop completed)")
             await self.async_add_assistant_message(full_reply)
@@ -415,6 +450,28 @@ class AgentSession:
         """
         return self.config.agent_loop.enabled and is_agentic_task(user_text)
 
+    @property
+    def _active_loop(self) -> AgentLoop | None:
+        """Return the manually assigned or most recently registered active loop."""
+        if self._manual_active_loop is not None:
+            return self._manual_active_loop
+        if self._active_loops:
+            return next(reversed(self._active_loops.values()))[1]
+        return None
+
+    @_active_loop.setter
+    def _active_loop(self, loop: AgentLoop | None) -> None:
+        self._manual_active_loop = loop
+
+    def get_active_loop(self, task: asyncio.Task[Any] | None = None) -> AgentLoop | None:
+        """Return the active AgentLoop bound to *task*, falling back to manual/latest loop."""
+        if task is not None:
+            for loop_task, loop in reversed(self._active_loops.values()):
+                if loop_task is task:
+                    return loop
+            return self._manual_active_loop
+        return self._active_loop
+
     async def run_loop(self, goal: str, run_id: str | None = None) -> AsyncIterator[LoopEvent]:
         """Drive the Plan → Act → Reflect loop for a multi-step goal.
 
@@ -422,52 +479,66 @@ class AgentSession:
         Raises LoopIterationLimitError if the ceiling is hit.
         """
         loop_cfg = self.config.agent_loop
+        lifecycle_enabled = invocation_lifecycle_enabled()
         registry = ToolRegistry(config=self.config)
-        self.mcp_manager.register_tools(registry)
-
-        # Load any configured tool plugins into the registry
-        if self.config.app.plugins:
-            for plugin_path in self.config.app.plugins:
-                registry.load_plugin_file(plugin_path)
-
-        # Prepare rich initial context combining environment and recent conversation history
-        conv_parts: list[str] = [build_environment_system_prompt(self.config)]
-        if self.history:
-            recent_turns = [m for m in self.history if m.role in ("user", "assistant")][-6:]
-            if recent_turns:
-                conv_summary = "\n".join(
-                    f"{m.role.upper()}: {(m.content or '')[:250]}" for m in recent_turns
-                )
-                conv_parts.append(f"Conversation Context:\n{conv_summary}")
-        initial_context = "\n\n".join(conv_parts)
-
-        max_cost = getattr(self.config.routing, "max_cost_usd", None) or getattr(
-            self.config.agent_loop, "max_cost_usd", None
-        )
-
-        loop = AgentLoop(
-            goal=goal,
-            registry=registry,
-            router=self.router,
-            max_iterations=loop_cfg.max_iterations,
-            plan_model=loop_cfg.plan_model_override or None,
-            reflect_model=loop_cfg.reflect_model_override or None,
-            config=self.config,
-            run_id=run_id,
-            initial_context=initial_context,
-            max_cost_usd=max_cost,
-            drift_detector=self.drift_detector,
-            auto_healing=self.auto_healing,
-        )
-
-
+        loop: AgentLoop | None = None
+        invocation_token = object()
         try:
-            async for event in loop.run():
-                yield event
+            self.mcp_manager.register_tools(registry)
+
+            # Load any configured tool plugins into the registry
+            if self.config.app.plugins:
+                for plugin_path in self.config.app.plugins:
+                    registry.load_plugin_file(plugin_path)
+
+            # Prepare rich initial context combining environment and recent conversation history
+            conv_parts: list[str] = [build_environment_system_prompt(self.config)]
+            if self.history:
+                recent_turns = [m for m in self.history if m.role in ("user", "assistant")][-6:]
+                if recent_turns:
+                    conv_summary = "\n".join(
+                        f"{m.role.upper()}: {(m.content or '')[:250]}" for m in recent_turns
+                    )
+                    conv_parts.append(f"Conversation Context:\n{conv_summary}")
+            initial_context = "\n\n".join(conv_parts)
+
+            max_cost = getattr(self.config.routing, "max_cost_usd", None) or getattr(
+                self.config.agent_loop, "max_cost_usd", None
+            )
+
+            loop = AgentLoop(
+                goal=goal,
+                registry=registry,
+                router=self.router,
+                max_iterations=loop_cfg.max_iterations,
+                plan_model=loop_cfg.plan_model_override or None,
+                reflect_model=loop_cfg.reflect_model_override or None,
+                config=self.config,
+                run_id=run_id,
+                initial_context=initial_context,
+                max_cost_usd=max_cost,
+                drift_detector=self.drift_detector,
+                auto_healing=self.auto_healing,
+            )
+            loop._lifecycle_enabled = lifecycle_enabled
+            if lifecycle_enabled:
+                self._active_loops[invocation_token] = (asyncio.current_task(), loop)
+
+            async with closing_loop_stream(loop.run()) as events:
+                async for event in events:
+                    yield event
         finally:
-            cost = getattr(loop, "cumulative_cost_usd", 0.0)
-            if cost > 0.0:
-                self.cumulative_cost_usd += cost
+            if lifecycle_enabled:
+                self._active_loops.pop(invocation_token, None)
+            if loop is not None:
+                cost = getattr(loop, "cumulative_cost_usd", 0.0)
+                if cost > 0.0:
+                    self.cumulative_cost_usd += cost
+            if lifecycle_enabled:
+                try:
+                    await close_resource_safely(loop, "agent loop", logger)
+                finally:
+                    await close_resource_safely(registry, "tool registry", logger)
 
     async def auto_ground_workspace(self, root_dir: str | Path = ".") -> str | None:
         """Inspect git repository state and inject workspace context into system instructions."""

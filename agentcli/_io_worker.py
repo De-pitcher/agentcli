@@ -26,6 +26,8 @@ ALLOWED_OPERATIONS = frozenset(
         "file_ops",
         "shell_execution",
         "workspace_list_tree",
+        "worktree_catalog",
+        "worktree_git",
     }
 )
 
@@ -61,6 +63,14 @@ def filesystem(request: dict[str, Any]) -> Any:
     policy = RunPolicy(**data)
 
     with policy.activate():
+        if operation == "worktree_git":
+            from .worktree.inventory import resolve_git
+
+            return resolve_git(policy)
+        if operation == "worktree_catalog":
+            from .worktree.inventory import read_catalog
+
+            return read_catalog(policy)
         if operation == "path":
             return str(policy.path(request["path"], write=request.get("write", False)))
         if operation == "authorize":

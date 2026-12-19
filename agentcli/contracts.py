@@ -119,13 +119,12 @@ def validate(value: Any, schema: dict[str, Any], location: str = "arguments") ->
             "maxLength", 1048576
         ):
             raise ValueError(f"Invalid {location} length")
-    elif kind in {"integer", "number"}:
-        if (
-            not math.isfinite(value)
-            or value < schema.get("minimum", -math.inf)
-            or value > schema.get("maximum", math.inf)
-        ):
-            raise ValueError(f"Invalid {location} number")
+    elif kind in {"integer", "number"} and (
+        not math.isfinite(value)
+        or value < schema.get("minimum", -math.inf)
+        or value > schema.get("maximum", math.inf)
+    ):
+        raise ValueError(f"Invalid {location} number")
 
 
 @dataclass(frozen=True)
